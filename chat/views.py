@@ -1,0 +1,385 @@
+import hashlib
+import json
+import logging
+import os
+import secrets
+import threading
+from datetime import timedelta
+
+from django.conf import settings
+from django.contrib.auth import authenticate
+from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.core.mail import send_mail
+from django.db.models import Q
+from django.core.mail.backends.smtp import EmailBackend
+from django.core.validators import validate_email
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+
+from rest_framework.authtoken.models import Token
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.response import Response
+from rest_framework.throttling import AnonRateThrottle
+
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from pywebpush import WebPushException, webpush
+
+from .models import CompanyConfig, Conversation, EmailOTP, MailConfig, Message, PushSubscription
+
+logger = logging.getLogger(__name__)
+
+# Create your views here.
+class AuthThrottle(AnonRateThrottle):
+    scope = "auth"
+
+OTP_TTL = timedelta(minutes=10)
+OTP_MAX_ATTEMPTS = 5
+MESSAGE_TTL = timedelta(days=30)
+
+
+def mail_connection():
+    """SMTP connection built from the admin-editable MailConfig row (priority) or
+    EMAIL_* env vars; None means 'use the settings MAILERS entry' (console in dev)."""
+    cfg = MailConfig.objects.first()
+    if cfg and cfg.smtp_host:
+        conn = EmailBackend(alias="mailconfig",
+                            host=cfg.smtp_host, port=cfg.smtp_port,
+                            username=cfg.smtp_user, password=cfg.smtp_password,
+                            use_tls=cfg.use_tls)
+        return conn, cfg.from_email or None
+    if os.environ.get("EMAIL_HOST"):
+        # The MAILERS default already carries these options; a sender override
+        # still comes from DEFAULT_FROM_EMAIL.
+        return None, os.environ.get("DEFAULT_FROM_EMAIL") or os.environ.get("EMAIL_HOST_USER") or None
+    return None, None
+
+
+def send_otp(user):
+    code = f"{secrets.randbelow(10**6):06d}"
+    EmailOTP.objects.update_or_create(
+        user=user,
+        defaults={
+            "code_hash": hashlib.sha256(
+                f"{code}{user.pk}{settings.SECRET_KEY}".encode()).hexdigest(),
+            "attempts": 0,
+        },
+    )
+    conn, sender = mail_connection()
+    send_mail(
+        "Your Support Chat verification code",
+        f"Hi {user.username},\n\nYour verification code is: {code}\n\n"
+        f"It expires in {OTP_TTL.seconds // 60} minutes.",
+        sender,
+        [user.email],
+        connection=conn,
+    )
+
+
+def cleanup_old_messages():
+    Message.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).delete()
+
+
+def user_data(user):
+    token, _ = Token.objects.get_or_create(user=user)
+    return { "id" : user.pk, "token" : token.key, "username" : user.username, "is_admin" : user.is_staff }
+
+def message_data(m):
+    return { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
+             "image" : m.image.url if m.image else None,
+             "edited" : m.edited, "from_admin" : m.sender.is_staff,
+             "created" : m.created.isoformat() }
+
+def conversation_data(c):
+    last = c.messages.last()
+    return { "id" : c.id, "customer" : c.customer.username, "customer_id" : c.customer_id,
+             "is_open" : c.is_open, "last" : last.text if last else "" }
+
+def broadcast(chat, message):
+    event = { "type" : "chat.update", "data" : {
+        "conversation" : conversation_data(chat),
+        "message" : message_data(message) if message else None,
+    }}
+
+    layer = get_channel_layer()
+    for group in ("admins", f"user_{chat.customer_id}"):
+        async_to_sync(layer.group_send)(group, event)
+
+
+def send_push(user, chat):
+    """Deliver a Web Push notification to every active subscription of `user`.
+    Payload stays generic — no message content, so lock screens stay private."""
+    title = "New message from Support" if not user.is_staff else f"New message from {chat.customer.username}"
+    payload = json.dumps({
+        "title" : title,
+        "body" : "You have a new message. Tap to view your conversation.",
+        "url" : f"/?conv={chat.id}",
+        "icon" : "/icons/icon-192.png",
+    })
+    for sub in PushSubscription.objects.filter(user=user):
+        try:
+            webpush(
+                subscription_info={"endpoint": sub.endpoint,
+                                   "keys": {"p256dh": sub.p256dh, "auth": sub.auth}},
+                data=payload,
+                vapid_private_key=settings.VAPID_PRIVATE_KEY,
+                vapid_claims={"sub": settings.VAPID_CLAIMS_SUB},
+            )
+        except WebPushException as e:
+            status = getattr(e.response, "status_code", None)
+            if status in (404, 410):
+                sub.delete()  # expired/invalid — clean up
+            else:
+                logger.warning("Web push to user %s failed: %s", user.pk, e)
+
+
+def notify_message(chat, message):
+    """Push-notify the other party of a new message (agent → customer,
+    customer → all staff). Skips recipients already viewing this conversation."""
+    if not settings.VAPID_PRIVATE_KEY:
+        return
+    from .consumers import VIEWING  # same-process presence; avoids a Redis lookup
+    if message.sender.is_staff:
+        targets = [chat.customer]
+    else:
+        targets = User.objects.filter(is_staff=True)
+    for target in targets:
+        if target.pk != message.sender_id and VIEWING.get(target.pk) != chat.pk:
+            send_push(target, chat)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([AuthThrottle])
+def register(request):
+    username = str(request.data.get("username", "")).strip()
+    email = str(request.data.get("email", "")).strip()
+    password = str(request.data.get("password", ""))
+
+    if not username or len(username) > 150:
+        return Response({ "error" : "Enter a username of up to 150 characters." }, status=400)
+    try:
+        validate_email(email)
+    except ValidationError:
+        return Response({ "error" : "Enter a valid email address." }, status=400)
+    if User.objects.filter(username__iexact=username).exists():
+        return Response({ "error" : "That username is taken." }, status=400)
+    if User.objects.filter(email__iexact=email).exists():
+        return Response({ "error" : "That email is already registered." }, status=400)
+    try:
+        validate_password(password)
+    except ValidationError as e:
+        return Response({ "error" : " ".join(e.messages) },  status=400)
+
+    user = User.objects.create_user(username=username, email=email, password=password, is_active=False)
+    send_otp(user)
+    return Response({ "detail" : "Account created — check your email for a verification code." },  status=201)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([AuthThrottle])
+def verify_email(request):
+    username = str(request.data.get("username", "")).strip()
+    code = str(request.data.get("code", "")).strip()
+    user = User.objects.filter(username__iexact=username).first()
+
+    if not user or user.is_active or not hasattr(user, "email_otp"):
+        return Response({ "error" : "No pending verification for that account." }, status=400)
+
+    otp = user.email_otp
+    if timezone.now() - otp.created > OTP_TTL:
+        return Response({ "error" : "That code has expired — request a new one.", "expired" : True }, status=400)
+    if otp.attempts >= OTP_MAX_ATTEMPTS:
+        return Response({ "error" : "Too many attempts — request a new code.", "expired" : True }, status=400)
+
+    digest = hashlib.sha256(f"{code}{user.pk}{settings.SECRET_KEY}".encode()).hexdigest()
+    if digest != otp.code_hash:
+        otp.attempts += 1
+        otp.save(update_fields=["attempts"])
+        return Response({ "error" : "Wrong code." }, status=400)
+
+    user.is_active = True
+    user.save(update_fields=["is_active"])
+    otp.delete()
+    return Response(user_data(user))
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([AuthThrottle])
+def resend_verification(request):
+    user = User.objects.filter(username__iexact=str(request.data.get("username", "")).strip()).first()
+    if not user or not user.check_password(str(request.data.get("password", ""))):
+        return Response({ "error" : "Wrong username or password." }, status=400)
+    if user.is_active:
+        return Response({ "error" : "That account is already verified." }, status=400)
+    send_otp(user)
+    return Response({ "detail" : "Verification code sent again." })
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([AuthThrottle])
+def login(request):
+    user = authenticate(username = str(request.data.get("username", "")).strip(),
+                        password = str(request.data.get("password", "")))
+
+    if not user:
+        pending = User.objects.filter(username__iexact=str(request.data.get("username", "")).strip()).first()
+        if pending and not pending.is_active and pending.check_password(str(request.data.get("password", ""))):
+            return Response({ "error" : "Please verify your email before logging in.", "unverified" : True }, status=400)
+        return Response({ "error" : "Wrong username or password." }, status=400)
+    return Response(user_data(user))
+
+@api_view(["GET"])
+def conversations(request):
+    cleanup_old_messages()
+    if request.user.is_staff:
+        chats = Conversation.objects.all()
+    else:
+        Conversation.objects.get_or_create(customer = request.user)
+        chats = Conversation.objects.filter(customer = request.user)
+    return Response([conversation_data(c) for c in chats])
+
+
+@api_view(["GET", "POST"])
+def messages(request, pk):
+    # Admin can open any chat, customers only their own
+    chats = Conversation.objects.all()
+    if not request.user.is_staff:
+        chats = chats.filter(customer = request.user)
+    chat = get_object_or_404(chats, pk=pk)
+
+    if request.method == "GET":
+        return Response([message_data(m) for m in chat.messages.all()])
+
+    text = str(request.data.get("text", "")).strip()
+    image = request.FILES.get("image")
+    if len(text) > 2000:
+        return Response({ "error" : "A  message can have up to 2000 characters." }, status=400)
+    if not text and not image:
+        return Response({ "error" : "Send a message or attach an image." }, status=400)
+    if image:
+        if image.size > 5 * 1024 * 1024:
+            return Response({ "error" : "Images can be up to 5 MB." }, status=400)
+        if image.content_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+            return Response({ "error" : "Only JPEG, PNG, GIF and WebP images are allowed." }, status=400)
+    message = Message.objects.create(conversation=chat, sender=request.user, text=text,
+                                     image=image if image else "")
+    chat.updated = timezone.now()
+    if not request.user.is_staff:
+        chat.is_open = True
+    chat.save()
+    broadcast(chat, message)
+    threading.Thread(target=notify_message, args=(chat, message), daemon=True).start()
+    return Response(message_data(message), status=201)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAdminUser])
+def conversation_detail(request, pk):
+    chat = get_object_or_404(Conversation, pk=pk)
+    chat.is_open = bool(request.data.get("is_open", chat.is_open))
+    chat.save(update_fields=["is_open"])
+    broadcast(chat, None)
+    return Response(conversation_data(chat))
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAdminUser])
+def edit_message(request, pk):
+    message = get_object_or_404(Message, pk=pk)
+    text = str(request.data.get("text", "")).strip()
+    if not text or len(text) > 2000:
+        return Response({ "error" : "A message must have 1 to 2000 characters." }, status=400)
+    message.text = text
+    message.edited = True
+    message.save(update_fields=["text", "edited"])
+    broadcast(message.conversation, message)
+    return Response(message_data(message))
+
+
+def admin_user_data(u):
+    return { "id" : u.id, "username" : u.username, "email" : u.email,
+             "is_admin" : u.is_staff, "is_active" : u.is_active,
+             "joined" : u.date_joined.isoformat() }
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def site_config(request):
+    cfg = CompanyConfig.objects.first()
+    return Response({ "company_name" : cfg.company_name if cfg else "Chat Support" })
+
+
+@api_view(["GET"])
+def push_key(request):
+    return Response({ "public_key" : settings.VAPID_PUBLIC_KEY })
+
+
+@api_view(["POST"])
+def push_subscribe(request):
+    endpoint = str(request.data.get("endpoint", ""))
+    keys = request.data.get("keys") or {}
+    p256dh, auth = str(keys.get("p256dh", "")), str(keys.get("auth", ""))
+    if not endpoint.startswith("https://") or not p256dh or not auth:
+        return Response({ "error" : "Invalid push subscription." }, status=400)
+    PushSubscription.objects.update_or_create(
+        endpoint=endpoint,
+        defaults={"user" : request.user, "p256dh" : p256dh, "auth" : auth})
+    return Response(status=201)
+
+
+@api_view(["POST"])
+def push_unsubscribe(request):
+    endpoint = str(request.data.get("endpoint", ""))
+    PushSubscription.objects.filter(user=request.user, endpoint=endpoint).delete()
+    return Response(status=204)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAdminUser])
+def users(request):
+    if request.method == "GET":
+        visible = User.objects.filter(Q(is_staff=False) | Q(pk=request.user.pk))
+        return Response([admin_user_data(u) for u in visible.order_by("-date_joined")])
+
+    if request.data.get("is_admin") or request.data.get("is_staff"):
+        return Response({ "error" : "Support handlers can only be created in the Django admin panel." }, status=400)
+
+    username = str(request.data.get("username", "")).strip()
+    email = str(request.data.get("email", "")).strip()
+    password = str(request.data.get("password", ""))
+
+    if not username or len(username) > 150:
+        return Response({ "error" : "Enter a username of up to 150 characters." }, status=400)
+    if email:
+        try:
+            validate_email(email)
+        except ValidationError:
+            return Response({ "error" : "Enter a valid email address." }, status=400)
+    if User.objects.filter(username__iexact=username).exists():
+        return Response({ "error" : "That username is taken." }, status=400)
+    try:
+        validate_password(password)
+    except ValidationError as e:
+        return Response({ "error" : " ".join(e.messages) }, status=400)
+
+    user = User.objects.create_user(username=username, email=email, password=password)
+    return Response(admin_user_data(user), status=201)
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAdminUser])
+def user_detail(request, pk):
+    user = get_object_or_404(User, pk=pk)
+    if user.pk == request.user.pk:
+        return Response({ "error" : "You can't delete your own account." }, status=400)
+    if user.is_staff:
+        return Response({ "error" : "Support handlers can only be removed in the Django admin panel." }, status=400)
+    user.delete()
+    return Response(status=204)

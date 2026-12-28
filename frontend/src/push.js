@@ -4,9 +4,12 @@ export const pushSupported =
   "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 
 export function registerSw() {
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
+  if (!("serviceWorker" in navigator)) return;
+  if (!import.meta.env.PROD) {
+    navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister()));
+    return;
   }
+  navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("SW registration failed:", e));
 }
 
 function swReady() {

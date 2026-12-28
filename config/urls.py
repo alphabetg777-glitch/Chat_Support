@@ -36,6 +36,8 @@ urlpatterns = [
     path("api/push/subscribe/", views.push_subscribe),
     path("api/push/unsubscribe/", views.push_unsubscribe),
     path("api/favorites/", views.favorites),
+    path("api/favorite-games/", views.favorite_games),
+    path("api/favorite-games/<str:game_key>/", views.favorite_game),
     path("api/users/<int:pk>/favorite/", views.favorite_customer),
     path("api/users/", views.users),
     path("api/users/<int:pk>/", views.user_detail),

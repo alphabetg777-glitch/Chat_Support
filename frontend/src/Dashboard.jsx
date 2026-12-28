@@ -16,6 +16,8 @@ export default function Dashboard({ user, company, onLogout }) {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
   const [favoritePending, setFavoritePending] = useState(new Set());
+  const [favoriteGameKeys, setFavoriteGameKeys] = useState(new Set());
+  const [favoriteGamePending, setFavoriteGamePending] = useState(new Set());
   const launcherRef = useRef(null);
   const widgetRef = useRef(null);
   const viewingRef = useRef(null);
@@ -31,6 +33,19 @@ export default function Dashboard({ user, company, onLogout }) {
   const activeRef = useRef(null);
   const wsRef = useRef(null);
   const toast = useToast();
+
+const GAMES = [
+  { key: "juwa", name: "Juwa", url: "https://dl.juwa777.com/", tagline: "Mobile game portal", initials: "J", image: "https://back.checkmysweep.com/storage/uploads/games/b457d0c5c7ee97d7d26a7ccd5bb2a8bf.jpg", trending: true },
+  { key: "game-vault", name: "Game Vault", url: "https://download.gamevault999.com/", tagline: "Slots and fish games", initials: "GV", image: "https://back.checkmysweep.com/storage/uploads/games/ca0cc7114cf71d8f1b9c9a8469636183.jpg", trending: true },
+  { key: "fire-kirin", name: "Fire Kirin", url: "https://firekirin.com/", tagline: "Fish games and slots", initials: "FK", image: "https://back.checkmysweep.com/storage/uploads/games/fada908d980993074df54a8dec6b19a3.jpg" },
+  { key: "juwa-2", name: "Juwa 2.0", url: "https://m.juwa2.com/", tagline: "Web or mobile app", initials: "J2", image: "/games/juwa-2.png" },
+  { key: "milkyway", name: "Milkyway", url: "https://milkywayapp.xyz/", tagline: "Mobile arcade platform", initials: "M", image: "https://back.checkmysweep.com/storage/uploads/games/8f31be4469aa22d17e979efef4652957.jpg" },
+  { key: "orion-stars", name: "Orion Stars", url: "http://start.orionstars.vip:8580/index.html", tagline: "Player hub", initials: "OS", image: "https://back.checkmysweep.com/storage/uploads/games/6f1f48166270f5604f1f62fc1c9b544f.jpg" },
+  { key: "gameroom", name: "Gameroom", url: "https://www.gameroom777.com/", tagline: "Browser and Android", initials: "GR", image: "https://back.checkmysweep.com/storage/uploads/games/a7096bae89a6c6e943a6d1aef59e008b.png" },
+  { key: "dragon-fury-club", name: "Dragon Fury Club", url: "https://www.dragonfury.club/", tagline: "Player portal", initials: "DF", image: "/games/dragon-fury.png" },
+  { key: "vegas-sweeps", name: "Vegas Sweeps", url: "https://m.lasvegassweeps.com/", tagline: "Sweepstakes games", initials: "VS", image: "https://back.checkmysweep.com/storage/uploads/games/882be34b414df4accfb32f394539af43.jpg" },
+  { key: "ding-ding", name: "Ding Ding", url: "https://play.dingdinghouse.com/", tagline: "Social game library", initials: "DD", image: "https://back.checkmysweep.com/storage/uploads/games/2af11a54c9da26439fe1801b3e4c8ac2.jpg" },
+];
 
   const viewingId = pageVisible && (user.is_admin ? tab === "chat" : chatOpen) ? activeId : null;
 
@@ -92,11 +107,38 @@ export default function Dashboard({ user, company, onLogout }) {
   }
 
   useEffect(() => {
-    if (!user.is_admin) return;
-    api("favorites/", { token: user.token })
-      .then((ids) => setFavoriteIds(new Set(ids)))
+    const endpoint = user.is_admin ? "favorites/" : "favorite-games/";
+    api(endpoint, { token: user.token })
+      .then((ids) => user.is_admin ? setFavoriteIds(new Set(ids)) : setFavoriteGameKeys(new Set(ids)))
       .catch((e) => toast(e.message, "error"));
   }, [user, toast]);
+
+  function updateGameFavorite({ game_key, is_favorite }) {
+    setFavoriteGameKeys((prev) => {
+      const next = new Set(prev);
+      if (is_favorite) next.add(game_key);
+      else next.delete(game_key);
+      return next;
+    });
+  }
+
+  async function toggleGameFavorite(game) {
+    if (favoriteGamePending.has(game.key)) return;
+    setFavoriteGamePending((prev) => new Set(prev).add(game.key));
+    try {
+      updateGameFavorite(await api(`favorite-games/${game.key}/`, {
+        token: user.token, method: favoriteGameKeys.has(game.key) ? "DELETE" : "PUT",
+      }));
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setFavoriteGamePending((prev) => {
+        const next = new Set(prev);
+        next.delete(game.key);
+        return next;
+      });
+    }
+  }
 
   function select(id) {
     setUnread((u) => ({ ...u, [id]: 0 }));
@@ -240,8 +282,10 @@ export default function Dashboard({ user, company, onLogout }) {
         });
       }
       setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+      return m;
     } catch (e) {
       toast(e.message, "error");
+      return null;
     }
   }
 
@@ -291,6 +335,32 @@ export default function Dashboard({ user, company, onLogout }) {
     }
   }
 
+  const favoriteGames = GAMES.filter((g) => favoriteGameKeys.has(g.key));
+  const trendingGames = GAMES.filter((g) => g.trending);
+  const otherGames = GAMES.filter((g) => !g.trending);
+  const renderGame = (g) => (
+    <div className="game-card" key={g.name}>
+      <a className="game-open" href={g.url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${g.name}`}>
+        <span className="game-poster" aria-hidden="true">
+          {g.image && <img src={g.image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={(e) => e.currentTarget.parentElement.classList.add("image-failed")} />}
+          <span className="game-initials">{g.initials}</span>
+        </span>
+        <span className="game-text"><strong>{g.name}</strong><small>{g.tagline}</small></span>
+      </a>
+      <button
+        type="button"
+        className="game-favorite"
+        aria-pressed={favoriteGameKeys.has(g.key)}
+        aria-label={favoriteGameKeys.has(g.key) ? `Remove ${g.name} from favorites` : `Add ${g.name} to favorites`}
+        title={favoriteGameKeys.has(g.key) ? "Remove favorite" : "Add favorite"}
+        disabled={favoriteGamePending.has(g.key)}
+        onClick={() => toggleGameFavorite(g)}
+      >
+        ★
+      </button>
+    </div>
+  );
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -330,7 +400,32 @@ export default function Dashboard({ user, company, onLogout }) {
         </div>
       </header>
 
-      {!user.is_admin && <main className="customer-home"><span className="eyebrow">YOUR PRIVATE SPACE</span><h2>Dashboard</h2></main>}
+      {!user.is_admin && (
+        <main className="customer-home">
+          <section className="game-section favorites-section" aria-labelledby="favorite-games">
+            <h2 id="favorite-games">Favorite Games</h2>
+            {favoriteGames.length ? (
+              <div className="game-grid">
+                {favoriteGames.map(renderGame)}
+              </div>
+            ) : (
+              <p className="favorites-empty">Tap the star on any game to pin it here.</p>
+            )}
+          </section>
+          <section className="game-section trending-section" aria-labelledby="trending-games">
+            <h2 id="trending-games">Top Trending Games</h2>
+            <div className="game-grid">
+              {trendingGames.map(renderGame)}
+            </div>
+          </section>
+          <section className="game-section" aria-labelledby="all-games">
+            <h2 id="all-games">Games</h2>
+            <div className="game-grid">
+              {otherGames.map(renderGame)}
+            </div>
+          </section>
+        </main>
+      )}
 
       {user.is_admin && tab === "chat" && (
         <div className={activeId ? "chat mobile-open" : "chat"}>

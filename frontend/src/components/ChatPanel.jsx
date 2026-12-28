@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import Avatar from "./Avatar";
+import { useToast } from "./Toast";
+
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 function dayLabel(iso) {
   const d = new Date(iso);
@@ -22,29 +26,46 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
   const [editText, setEditText] = useState("");
   const [image, setImage] = useState(null);
   const [lightbox, setLightbox] = useState(null);
+  const [sending, setSending] = useState(false);
   const bottomRef = useRef(null);
   const boxRef = useRef(null);
   const fileRef = useRef(null);
+  const toast = useToast();
 
   useEffect(() => {
     const container = bottomRef.current?.parentElement;
     if (container) container.scrollTop = container.scrollHeight;
   }, [messages]);
 
-  function submit(e) {
+  async function submit(e) {
     e?.preventDefault();
     const text = draft.trim();
-    if (!text && !image) return;
-    setDraft("");
-    setImage(null);
-    if (boxRef.current) boxRef.current.style.height = "auto";
-    onSend(text, image);
+    if ((!text && !image) || sending) return;
+    setSending(true);
+    try {
+      if (await onSend(text, image)) {
+        setDraft("");
+        setImage(null);
+        if (boxRef.current) boxRef.current.style.height = "auto";
+      }
+    } finally {
+      setSending(false);
+    }
   }
 
   function pick(e) {
     const f = e.target.files?.[0];
     e.target.value = "";
-    if (f) setImage(f);
+    if (!f) return;
+    if (!IMAGE_TYPES.has(f.type)) {
+      toast("Only JPEG, PNG, GIF and WebP images are allowed.", "error");
+      return;
+    }
+    if (f.size > MAX_IMAGE_SIZE) {
+      toast("Images can be up to 5 MB.", "error");
+      return;
+    }
+    setImage(f);
   }
 
   function composerKey(e) {
@@ -182,13 +203,13 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
         <div className="attach-preview">
           <img src={URL.createObjectURL(image)} alt="to send" />
           <span>{image.name}</span>
-          <button className="icon-btn" onClick={() => setImage(null)} aria-label="Remove">✕</button>
+          <button className="icon-btn" onClick={() => setImage(null)} aria-label="Remove" disabled={sending}>✕</button>
         </div>
       )}
 
       <form className="composer" onSubmit={submit}>
-        <input ref={fileRef} type="file" accept="image/*" hidden onChange={pick} />
-        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach photo">📎</button>
+        <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden onChange={pick} />
+        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach photo" disabled={sending}>📎</button>
         <textarea
           ref={boxRef}
           rows={1}
@@ -199,7 +220,7 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
           maxLength={2000}
         />
         {draft.length > 1800 && <span className="count">{2000 - draft.length}</span>}
-        <button className="send" disabled={!draft.trim() && !image} aria-label="Send">➤</button>
+        <button className="send" disabled={sending || (!draft.trim() && !image)} aria-label="Send">➤</button>
       </form>
 
       {lightbox && (

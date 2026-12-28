@@ -89,6 +89,46 @@ class VerificationTests(TestCase):
         self.assertTrue(response.data["expired"])
 
 
+class FavoriteGameTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user("customer", password="pw")
+        self.other_customer = User.objects.create_user("other-customer", password="pw")
+        self.staff = User.objects.create_user("staff", password="pw", is_staff=True)
+        self.client = APIClient()
+        self.url = "/api/favorite-games/juwa/"
+
+    def test_endpoints_require_auth(self):
+        self.assertIn(self.client.get("/api/favorite-games/").status_code, (401, 403))
+        self.assertIn(self.client.put(self.url).status_code, (401, 403))
+        self.assertIn(self.client.delete(self.url).status_code, (401, 403))
+
+    def test_favorites_are_per_customer_and_idempotent(self):
+        from .models import FavoriteGame
+        self.client.force_authenticate(self.customer)
+        self.assertEqual(self.client.get("/api/favorite-games/").data, [])
+        self.assertEqual(self.client.put(self.url).data, {"game_key": "juwa", "is_favorite": True})
+        self.client.put(self.url)
+        self.assertEqual(FavoriteGame.objects.filter(user=self.customer).count(), 1)
+
+        self.client.force_authenticate(self.other_customer)
+        self.assertEqual(self.client.get("/api/favorite-games/").data, [])
+        self.client.put(self.url)
+        self.assertEqual(FavoriteGame.objects.count(), 2)
+
+        self.client.force_authenticate(self.customer)
+        self.assertEqual(self.client.delete(self.url).data, {"game_key": "juwa", "is_favorite": False})
+        self.client.delete(self.url)
+        self.assertEqual(FavoriteGame.objects.filter(user=self.customer).count(), 0)
+        self.assertEqual(FavoriteGame.objects.filter(user=self.other_customer).count(), 1)
+
+    def test_unknown_game_and_staff_rejected(self):
+        self.client.force_authenticate(self.customer)
+        self.assertEqual(self.client.put("/api/favorite-games/not-a-game/").status_code, 404)
+        self.client.force_authenticate(self.staff)
+        self.assertEqual(self.client.get("/api/favorite-games/").status_code, 403)
+        self.assertEqual(self.client.put(self.url).status_code, 403)
+
+
 class FavoritePrivacyTests(TestCase):
     def setUp(self):
         self.customer = User.objects.create_user("customer", email="customer@example.com")

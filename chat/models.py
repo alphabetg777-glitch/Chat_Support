@@ -40,6 +40,18 @@ class FavoriteCustomer(models.Model):
                                     related_name="shared_favorite")
 
 
+class FavoriteGame(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name="favorite_games")
+    game_key = models.CharField(max_length=50)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "game_key"], name="unique_favorite_game"),
+        ]
+        ordering = ["game_key"]
+
+
 class PushSubscription(models.Model):
     """Web Push subscription registered by a browser/device for a user."""
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="push_subscriptions")

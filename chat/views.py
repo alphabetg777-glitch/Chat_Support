@@ -32,7 +32,7 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from pywebpush import WebPushException, webpush
 
-from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription
+from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, FavoriteGame, MailConfig, Message, PushSubscription
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,10 @@ class AuthThrottle(AnonRateThrottle):
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
+GAME_KEYS = {
+    "juwa", "game-vault", "fire-kirin", "juwa-2", "milkyway", "orion-stars",
+    "gameroom", "dragon-fury-club", "vegas-sweeps", "ding-ding",
+}
 
 
 def mail_connection():
@@ -384,6 +388,28 @@ def favorite_customer(request, pk):
     event = {"type": "chat.update", "data": {"favorite": {"customer_id": customer.pk, "is_favorite": favorite}}}
     transaction.on_commit(lambda: async_to_sync(get_channel_layer().group_send)("admins", event))
     return Response(event["data"]["favorite"])
+
+
+@api_view(["GET"])
+def favorite_games(request):
+    if request.user.is_staff:
+        return Response({"error": "Favorite games are only available to customers."}, status=403)
+    return Response(list(request.user.favorite_games.values_list("game_key", flat=True)))
+
+
+@api_view(["PUT", "DELETE"])
+@transaction.atomic
+def favorite_game(request, game_key):
+    if request.user.is_staff:
+        return Response({"error": "Favorite games are only available to customers."}, status=403)
+    if game_key not in GAME_KEYS:
+        return Response({"error": "Unknown game."}, status=404)
+    favorite = request.method == "PUT"
+    if favorite:
+        FavoriteGame.objects.get_or_create(user=request.user, game_key=game_key)
+    else:
+        FavoriteGame.objects.filter(user=request.user, game_key=game_key).delete()
+    return Response({"game_key": game_key, "is_favorite": favorite})
 
 
 @api_view(["GET", "POST"])

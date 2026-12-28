@@ -67,6 +67,7 @@ Without `VAPID_*`, push notifications silently stay off — the rest of the app 
 ```bash
 python manage.py migrate
 python manage.py collectstatic --noinput   # → staticfiles/ (admin assets)
+install -d -m 755 media/chat_images       # writable by the service user
 python manage.py createsuperuser           # first support admin
 ```
 
@@ -114,6 +115,7 @@ sudo systemctl restart chatsupport
 - [ ] `DEBUG=False`, real `SECRET_KEY`, tight `ALLOWED_HOSTS`/`CORS_ALLOWED_ORIGINS`/`CSRF_TRUSTED_ORIGINS`
 - [ ] `DB_*` set (Postgres, not SQLite), `REDIS_URL` set
 - [ ] `sudo systemctl status chatsupport` → active; `journalctl -u chatsupport -f` for logs
+- [ ] `media/chat_images/` is writable by the service user; send an image and confirm `/media/...` returns 200
 - [ ] `curl https://chat.example.com/admin/` → 200/302; site loads; WS connects (DevTools → Network → WS)
 - [ ] Brevo domain authenticated; test a registration → OTP lands in inbox
 - [ ] PWA installable (manifest + sw.js served from `/`), 🔔 toggle subscribes, a reply triggers a notification — see PWA_SETUP.md

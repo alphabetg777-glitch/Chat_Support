@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { useToast } from "./components/Toast";
 import OtpInput from "./components/OtpInput";
 
-const RESEND_SECONDS = 30;
+const RESEND_SECONDS = 60;
 
 export default function Login({ onLogin, company = "Chat Support" }) {
     const [mode, setMode] = useState("login"); // login | register | otp
@@ -14,11 +14,14 @@ export default function Login({ onLogin, company = "Chat Support" }) {
     const lastBody = useRef(null);
     const toast = useToast();
 
+    useEffect(() => {
+        if (cooldown <= 0) return;
+        const timer = setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
+        return () => clearTimeout(timer);
+    }, [cooldown]);
+
     function startCooldown() {
         setCooldown(RESEND_SECONDS);
-        const t = setInterval(() => {
-            setCooldown((c) => (c <= 1 ? (clearInterval(t), 0) : c - 1));
-        }, 1000);
     }
 
     async function submit(e) {
@@ -61,12 +64,14 @@ export default function Login({ onLogin, company = "Chat Support" }) {
     }
 
     async function resend() {
+        if (busy || cooldown > 0) return;
         setBusy(true);
         try {
             const res = await api("resend-verification/", { method: "POST", body: lastBody.current });
             toast(res.detail);
             startCooldown();
         } catch (err) {
+            if (err.data?.retry_after) setCooldown(err.data.retry_after);
             toast(err.message, "error");
         } finally {
             setBusy(false);
@@ -94,6 +99,7 @@ export default function Login({ onLogin, company = "Chat Support" }) {
                         <p className="sub">
                             We sent a 6-digit verification code to the email for <strong>{username}</strong>.
                         </p>
+                        <p className="sub">Your code expires in <strong>10 minutes</strong>. You can resend it after <strong>1 minute</strong>.</p>
                         <OtpInput onComplete={verify} disabled={busy} />
                         <div className="otp-actions">
                             <button className="btn btn-ghost" disabled={busy || cooldown > 0} onClick={resend}>

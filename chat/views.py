@@ -12,11 +12,15 @@ from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
+from django.db import transaction
 from django.db.models import Q
 from django.core.mail.backends.smtp import EmailBackend
 from django.core.validators import validate_email
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.html import format_html
+from email.utils import formataddr, parseaddr
+from math import ceil
 
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
@@ -49,8 +53,8 @@ def mail_connection():
         conn = EmailBackend(alias="mailconfig",
                             host=cfg.smtp_host, port=cfg.smtp_port,
                             username=cfg.smtp_user, password=cfg.smtp_password,
-                            use_tls=cfg.use_tls)
-        return conn, cfg.from_email or None
+                            use_tls=cfg.use_tls, timeout=15)
+        return conn, cfg.from_email or settings.DEFAULT_FROM_EMAIL
     if os.environ.get("EMAIL_HOST"):
         # The MAILERS default already carries these options; a sender override
         # still comes from DEFAULT_FROM_EMAIL.
@@ -69,13 +73,26 @@ def send_otp(user):
         },
     )
     conn, sender = mail_connection()
+    sender = formataddr(("Chat Support", parseaddr(sender or settings.DEFAULT_FROM_EMAIL)[1]))
+    html = format_html(
+        '<div style="background:#f3f5f9;padding:32px 16px;font-family:Arial,sans-serif;color:#172033">'
+        '<div style="max-width:480px;margin:auto;background:white;border-radius:12px;padding:32px">'
+        '<h2 style="margin-top:0">Chat Support</h2><h1 style="font-size:24px">Verify your email</h1>'
+        '<p>Hello {},</p><p>Welcome to Chat Support. Enter the code below to verify your email address.</p>'
+        '<div style="background:#eef2ff;padding:20px;text-align:center;font-size:32px;letter-spacing:8px;font-weight:bold">{}</div>'
+        '<p>This code expires in <strong>10 minutes</strong>. You can request a new code after 1 minute.</p>'
+        '<p>Do not share this code with anyone. If you did not create an account, you can ignore this email.</p>'
+        '<hr style="border:0;border-top:1px solid #e5e7eb"><p style="font-size:12px;color:#64748b">'
+        'This is an automated message from Chat Support.</p></div></div>', user.username, code)
     send_mail(
-        "Your Support Chat verification code",
-        f"Hi {user.username},\n\nYour verification code is: {code}\n\n"
-        f"It expires in {OTP_TTL.seconds // 60} minutes.",
+        "Verify your email | Chat Support",
+        f"Hello {user.username},\n\nYour Chat Support verification code is: {code}\n\n"
+        "This code expires in 10 minutes. You can request a new code after 1 minute.\n\n"
+        "Do not share this code. If you did not create an account, ignore this email.\n\nChat Support",
         sender,
         [user.email],
         connection=conn,
+        html_message=html,
     )
 
 
@@ -211,14 +228,20 @@ def verify_email(request):
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([AuthThrottle])
+@transaction.atomic
 def resend_verification(request):
-    user = User.objects.filter(username__iexact=str(request.data.get("username", "")).strip()).first()
+    user = User.objects.select_for_update().filter(username__iexact=str(request.data.get("username", "")).strip()).first()
     if not user or not user.check_password(str(request.data.get("password", ""))):
         return Response({ "error" : "Wrong username or password." }, status=400)
     if user.is_active:
         return Response({ "error" : "That account is already verified." }, status=400)
+    otp = EmailOTP.objects.filter(user=user).first()
+    remaining = max(0, ceil(60 - (timezone.now() - otp.created).total_seconds())) if otp else 0
+    if remaining:
+        return Response({"error": "Please wait before requesting another code.", "retry_after": remaining},
+                        status=429, headers={"Retry-After": str(remaining)})
     send_otp(user)
-    return Response({ "detail" : "Verification code sent again." })
+    return Response({ "detail" : "Verification code sent again. It expires in 10 minutes." })
 
 
 @api_view(["POST"])

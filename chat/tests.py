@@ -1,4 +1,11 @@
+from datetime import timedelta
+from unittest.mock import patch
+
 from django.contrib.auth.models import User
+from django.utils import timezone
+
+from .models import EmailOTP
+from .views import send_otp
 from django.test import TestCase
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
@@ -42,3 +49,41 @@ class PushApiTests(TestCase):
         PushSubscription.objects.create(user=other, endpoint=SUB["endpoint"], p256dh="k1", auth="k2")
         self.client.post("/api/push/unsubscribe/", {"endpoint": SUB["endpoint"]}, format="json")
         self.assertEqual(PushSubscription.objects.count(), 1)
+
+
+class VerificationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("customer", email="customer@example.com",
+                                             password="test-password", is_active=False)
+        self.client = APIClient()
+        self.body = {"username": "customer", "password": "test-password"}
+
+    @patch("chat.views.send_mail")
+    def test_email_template_and_sender(self, send_mail):
+        send_otp(self.user)
+        args, kwargs = send_mail.call_args
+        self.assertTrue(args[2].startswith("Chat Support <"))
+        self.assertIn("10 minutes", args[1])
+        self.assertIn("1 minute", args[1])
+        self.assertIn("Verify your email", kwargs["html_message"])
+        self.assertEqual(EmailOTP.objects.get(user=self.user).attempts, 0)
+
+    @patch("chat.views.send_mail")
+    def test_resend_requires_one_minute(self, send_mail):
+        send_otp(self.user)
+        response = self.client.post("/api/resend-verification/", self.body, format="json")
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(response.data["retry_after"], 0)
+        self.assertEqual(send_mail.call_count, 1)
+        EmailOTP.objects.filter(user=self.user).update(created=timezone.now() - timedelta(seconds=61))
+        response = self.client.post("/api/resend-verification/", self.body, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(send_mail.call_count, 2)
+
+    @patch("chat.views.send_mail")
+    def test_code_expires_after_ten_minutes(self, send_mail):
+        send_otp(self.user)
+        EmailOTP.objects.filter(user=self.user).update(created=timezone.now() - timedelta(minutes=11))
+        response = self.client.post("/api/verify/", {"username": "customer", "code": "123456"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(response.data["expired"])

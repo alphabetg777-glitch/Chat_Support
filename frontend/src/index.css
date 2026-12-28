@@ -1097,13 +1097,38 @@ textarea {
     white-space: nowrap;
   }
 
+  .auth {
+    flex-direction: column;
+  }
+
   .auth-brand {
-    display: none;
+    flex: none;
+    padding: 24px;
+  }
+
+  .auth-brand .logo {
+    font-size: clamp(24px, 6vw, 32px);
+    overflow-wrap: anywhere;
+  }
+
+  .auth-brand .tagline {
+    font-size: 14px;
+    max-width: none;
   }
 
   .auth-main {
-    padding-top: 15dvh;
+    min-width: 0;
+    padding: 28px 16px;
     align-items: flex-start;
+  }
+
+  .auth-form .input {
+    font-size: 16px;
+    min-width: 0;
+  }
+
+  .auth-form .sub {
+    overflow-wrap: anywhere;
   }
 
   .dash-brand {

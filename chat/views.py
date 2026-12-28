@@ -301,7 +301,10 @@ def messages(request, pk):
     if not request.user.is_staff:
         chat.is_open = True
     chat.save()
-    broadcast(chat, message)
+    try:
+        broadcast(chat, message)
+    except Exception:
+        logger.exception("Failed to broadcast message %s", message.pk)
     threading.Thread(target=notify_message, args=(chat, message), daemon=True).start()
     return Response(message_data(message), status=201)
 

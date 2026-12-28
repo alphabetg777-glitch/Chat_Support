@@ -89,6 +89,22 @@ class VerificationTests(TestCase):
         self.assertTrue(response.data["expired"])
 
 
+class MessageApiTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user("customer", password="pw")
+        self.client = APIClient()
+        self.client.force_authenticate(self.customer)
+
+    @patch("chat.views.broadcast", side_effect=RuntimeError("Redis unavailable"))
+    def test_message_still_saves_when_broadcast_unavailable(self, broadcast):
+        from .models import Conversation, Message
+        chat = Conversation.objects.create(customer=self.customer)
+        response = self.client.post(f"/api/conversations/{chat.pk}/messages/", {"text": "hello"}, format="json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(Message.objects.get().text, "hello")
+        broadcast.assert_called_once()
+
+
 class FavoriteGameTests(TestCase):
     def setUp(self):
         self.customer = User.objects.create_user("customer", password="pw")

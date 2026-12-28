@@ -33,3 +33,4 @@ psycopg[binary]==3.3.2
 channels-redis==4.3.0
 pywebpush==2.5.0
 py-vapid==1.9.6
+Pillow==12.1.0

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+
+# Secrets / env
+.env
+
+# Local database & user uploads
+db.sqlite3
+media/
+staticfiles/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Misc
+*.pem
+.DS_Store

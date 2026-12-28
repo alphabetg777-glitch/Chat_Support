@@ -1,6 +1,6 @@
 # /etc/systemd/system/chatsupport.service
 [Unit]
-Description=Chat Support (Daphne ASGI server)
+Description=Alphabet-777 (Daphne ASGI server)
 After=network.target postgresql.service redis-server.service
 
 [Service]

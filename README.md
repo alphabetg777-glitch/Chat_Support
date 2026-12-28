@@ -1,4 +1,4 @@
-# Chat Support
+# Alphabet-777
 
 Real-time customer support chat — Django 6 + DRF + Channels backend, React + Vite frontend.
 

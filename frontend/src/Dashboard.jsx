@@ -16,8 +16,6 @@ export default function Dashboard({ user, company, onLogout }) {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
   const [favoritePending, setFavoritePending] = useState(new Set());
-  const [favoriteGameKeys, setFavoriteGameKeys] = useState(new Set());
-  const [favoriteGamePending, setFavoriteGamePending] = useState(new Set());
   const launcherRef = useRef(null);
   const widgetRef = useRef(null);
   const viewingRef = useRef(null);
@@ -28,6 +26,7 @@ export default function Dashboard({ user, company, onLogout }) {
   const [online, setOnline] = useState(new Set());
   const [supportOnline, setSupportOnline] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
   const activeRef = useRef(null);
@@ -107,38 +106,11 @@ const GAMES = [
   }
 
   useEffect(() => {
-    const endpoint = user.is_admin ? "favorites/" : "favorite-games/";
-    api(endpoint, { token: user.token })
-      .then((ids) => user.is_admin ? setFavoriteIds(new Set(ids)) : setFavoriteGameKeys(new Set(ids)))
+    if (!user.is_admin) return;
+    api("favorites/", { token: user.token })
+      .then((ids) => setFavoriteIds(new Set(ids)))
       .catch((e) => toast(e.message, "error"));
   }, [user, toast]);
-
-  function updateGameFavorite({ game_key, is_favorite }) {
-    setFavoriteGameKeys((prev) => {
-      const next = new Set(prev);
-      if (is_favorite) next.add(game_key);
-      else next.delete(game_key);
-      return next;
-    });
-  }
-
-  async function toggleGameFavorite(game) {
-    if (favoriteGamePending.has(game.key)) return;
-    setFavoriteGamePending((prev) => new Set(prev).add(game.key));
-    try {
-      updateGameFavorite(await api(`favorite-games/${game.key}/`, {
-        token: user.token, method: favoriteGameKeys.has(game.key) ? "DELETE" : "PUT",
-      }));
-    } catch (e) {
-      toast(e.message, "error");
-    } finally {
-      setFavoriteGamePending((prev) => {
-        const next = new Set(prev);
-        next.delete(game.key);
-        return next;
-      });
-    }
-  }
 
   function select(id) {
     setUnread((u) => ({ ...u, [id]: 0 }));
@@ -227,6 +199,9 @@ const GAMES = [
         updateFavorite(data.favorite);
         return;
       }
+      if (data.message_deleted) {
+        setMessages((prev) => prev.filter((m) => m.id !== data.message_deleted.id));
+      }
       if (!data.conversation) return;
       if (!data.message) { // status-only update (open/close)
         setChats((prev) => prev.map((c) => (c.id === data.conversation.id ? data.conversation : c)));
@@ -298,6 +273,16 @@ const GAMES = [
     }
   }
 
+  async function deleteMessage(id) {
+    try {
+      await api(`messages/${id}/`, { token: user.token, method: "DELETE" });
+      setMessages((prev) => prev.filter((m) => m.id !== id));
+      toast("Message deleted.");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
   async function toggleOpen() {
     if (!active) return;
     try {
@@ -335,7 +320,6 @@ const GAMES = [
     }
   }
 
-  const favoriteGames = GAMES.filter((g) => favoriteGameKeys.has(g.key));
   const trendingGames = GAMES.filter((g) => g.trending);
   const otherGames = GAMES.filter((g) => !g.trending);
   const renderGame = (g) => (
@@ -347,17 +331,6 @@ const GAMES = [
         </span>
         <span className="game-text"><strong>{g.name}</strong><small>{g.tagline}</small></span>
       </a>
-      <button
-        type="button"
-        className="game-favorite"
-        aria-pressed={favoriteGameKeys.has(g.key)}
-        aria-label={favoriteGameKeys.has(g.key) ? `Remove ${g.name} from favorites` : `Add ${g.name} to favorites`}
-        title={favoriteGameKeys.has(g.key) ? "Remove favorite" : "Add favorite"}
-        disabled={favoriteGamePending.has(g.key)}
-        onClick={() => toggleGameFavorite(g)}
-      >
-        ★
-      </button>
     </div>
   );
 
@@ -402,16 +375,6 @@ const GAMES = [
 
       {!user.is_admin && (
         <main className="customer-home">
-          <section className="game-section favorites-section" aria-labelledby="favorite-games">
-            <h2 id="favorite-games">Favorite Games</h2>
-            {favoriteGames.length ? (
-              <div className="game-grid">
-                {favoriteGames.map(renderGame)}
-              </div>
-            ) : (
-              <p className="favorites-empty">Tap the star on any game to pin it here.</p>
-            )}
-          </section>
           <section className="game-section trending-section" aria-labelledby="trending-games">
             <h2 id="trending-games">Top Trending Games</h2>
             <div className="game-grid">
@@ -439,6 +402,7 @@ const GAMES = [
               messages={messages}
               onSend={send}
               onEdit={editMessage}
+              onDelete={setDeleteMessageId}
               onBack={user.is_admin ? () => setActiveId(null) : null}
               onToggleOpen={user.is_admin ? toggleOpen : null}
               online={user.is_admin ? online.has(active.customer_id) : supportOnline}
@@ -474,6 +438,24 @@ const GAMES = [
             {unread[activeId] > 0 && <span className="unread" aria-label={`${unread[activeId]} unread messages`}>{unread[activeId]}</span>}
           </button>
         </>
+      )}
+
+      {deleteMessageId && (
+        <Modal
+          title={user.is_superuser ? "Delete message?" : "Remove this message?"}
+          confirmLabel={user.is_superuser ? "Delete" : "Remove for me"}
+          danger
+          onConfirm={() => {
+            const id = deleteMessageId;
+            setDeleteMessageId(null);
+            deleteMessage(id);
+          }}
+          onClose={() => setDeleteMessageId(null)}
+        >
+          {user.is_superuser
+            ? "This message and its attachment will be permanently deleted for everyone."
+            : "This message will be removed only from your view. The customer will still see it."}
+        </Modal>
       )}
 
       {confirmLogout && (

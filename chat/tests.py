@@ -62,7 +62,7 @@ class VerificationTests(TestCase):
     def test_email_template_and_sender(self, send_mail):
         send_otp(self.user)
         args, kwargs = send_mail.call_args
-        self.assertTrue(args[2].startswith("Chat Support <"))
+        self.assertTrue(args[2].startswith("Alphabet-777 <"))
         self.assertIn("10 minutes", args[1])
         self.assertIn("1 minute", args[1])
         self.assertIn("Verify your email", kwargs["html_message"])
@@ -104,45 +104,45 @@ class MessageApiTests(TestCase):
         self.assertEqual(Message.objects.get().text, "hello")
         broadcast.assert_called_once()
 
+    def test_only_superuser_can_delete_message(self):
+        from .models import Conversation, Message
+        chat = Conversation.objects.create(customer=self.customer)
+        message = Message.objects.create(conversation=chat, sender=self.customer, text="remove me")
+        root = User.objects.create_superuser("root", password="pw", email="root@example.com")
 
-class FavoriteGameTests(TestCase):
-    def setUp(self):
-        self.customer = User.objects.create_user("customer", password="pw")
-        self.other_customer = User.objects.create_user("other-customer", password="pw")
-        self.staff = User.objects.create_user("staff", password="pw", is_staff=True)
-        self.client = APIClient()
-        self.url = "/api/favorite-games/juwa/"
+        self.assertEqual(self.client.delete(f"/api/messages/{message.pk}/").status_code, 403)
+        self.client.force_authenticate(root)
+        self.assertEqual(self.client.delete(f"/api/messages/{message.pk}/").status_code, 204)
+        self.assertFalse(Message.objects.filter(pk=message.pk).exists())
 
-    def test_endpoints_require_auth(self):
-        self.assertIn(self.client.get("/api/favorite-games/").status_code, (401, 403))
-        self.assertIn(self.client.put(self.url).status_code, (401, 403))
-        self.assertIn(self.client.delete(self.url).status_code, (401, 403))
+    def test_staff_delete_hides_message_for_them_only(self):
+        from .models import Conversation, Message
+        chat = Conversation.objects.create(customer=self.customer)
+        message = Message.objects.create(conversation=chat, sender=self.customer, text="hide me")
+        staff = User.objects.create_user("staff", password="pw", is_staff=True)
+        other_staff = User.objects.create_user("staff2", password="pw", is_staff=True)
 
-    def test_favorites_are_per_customer_and_idempotent(self):
-        from .models import FavoriteGame
+        self.client.force_authenticate(staff)
+        self.assertEqual(self.client.delete(f"/api/messages/{message.pk}/").status_code, 204)
+        self.assertTrue(Message.objects.filter(pk=message.pk).exists())
+
+        response = self.client.get(f"/api/conversations/{chat.pk}/messages/")
+        self.assertNotIn("hide me", response.content.decode())
+
+        self.client.force_authenticate(other_staff)
+        response = self.client.get(f"/api/conversations/{chat.pk}/messages/")
+        self.assertIn("hide me", response.content.decode())
+
         self.client.force_authenticate(self.customer)
-        self.assertEqual(self.client.get("/api/favorite-games/").data, [])
-        self.assertEqual(self.client.put(self.url).data, {"game_key": "juwa", "is_favorite": True})
-        self.client.put(self.url)
-        self.assertEqual(FavoriteGame.objects.filter(user=self.customer).count(), 1)
+        response = self.client.get(f"/api/conversations/{chat.pk}/messages/")
+        self.assertIn("hide me", response.content.decode())
 
-        self.client.force_authenticate(self.other_customer)
-        self.assertEqual(self.client.get("/api/favorite-games/").data, [])
-        self.client.put(self.url)
-        self.assertEqual(FavoriteGame.objects.count(), 2)
+    def test_login_marks_superuser(self):
+        root = User.objects.create_superuser("root", password="pw", email="root@example.com")
+        response = APIClient().post("/api/login/", {"username": "root", "password": "pw"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["is_superuser"])
 
-        self.client.force_authenticate(self.customer)
-        self.assertEqual(self.client.delete(self.url).data, {"game_key": "juwa", "is_favorite": False})
-        self.client.delete(self.url)
-        self.assertEqual(FavoriteGame.objects.filter(user=self.customer).count(), 0)
-        self.assertEqual(FavoriteGame.objects.filter(user=self.other_customer).count(), 1)
-
-    def test_unknown_game_and_staff_rejected(self):
-        self.client.force_authenticate(self.customer)
-        self.assertEqual(self.client.put("/api/favorite-games/not-a-game/").status_code, 404)
-        self.client.force_authenticate(self.staff)
-        self.assertEqual(self.client.get("/api/favorite-games/").status_code, 403)
-        self.assertEqual(self.client.put(self.url).status_code, 403)
 
 
 class FavoritePrivacyTests(TestCase):

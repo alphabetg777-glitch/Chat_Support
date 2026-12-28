@@ -17,6 +17,8 @@ class Message(models.Model):
     text = models.TextField(max_length=2000, blank=True)
     image = models.ImageField(upload_to="chat_images/", blank=True)
     edited = models.BooleanField(default=False)
+    hidden_for = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True,
+                                        related_name="hidden_messages")
     created = models.DateTimeField(auto_now_add=True, db_index=True)
     
     class Meta:
@@ -25,7 +27,7 @@ class Message(models.Model):
 
 class CompanyConfig(models.Model):
     """Singleton row — company name shown across the UI, editable via the admin."""
-    company_name = models.CharField(max_length=120, default="Chat Support")
+    company_name = models.CharField(max_length=120, default="Alphabet-777")
 
     def save(self, *args, **kwargs):
         self.pk = 1
@@ -39,17 +41,6 @@ class FavoriteCustomer(models.Model):
     customer = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
                                     related_name="shared_favorite")
 
-
-class FavoriteGame(models.Model):
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
-                             related_name="favorite_games")
-    game_key = models.CharField(max_length=50)
-
-    class Meta:
-        constraints = [
-            models.UniqueConstraint(fields=["user", "game_key"], name="unique_favorite_game"),
-        ]
-        ordering = ["game_key"]
 
 
 class PushSubscription(models.Model):

@@ -32,7 +32,7 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from pywebpush import WebPushException, webpush
 
-from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, FavoriteGame, MailConfig, Message, PushSubscription
+from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +43,6 @@ class AuthThrottle(AnonRateThrottle):
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
-GAME_KEYS = {
-    "juwa", "game-vault", "fire-kirin", "juwa-2", "milkyway", "orion-stars",
-    "gameroom", "dragon-fury-club", "vegas-sweeps", "ding-ding",
-}
 
 
 def mail_connection():
@@ -66,6 +62,11 @@ def mail_connection():
     return None, None
 
 
+def company_name():
+    cfg = CompanyConfig.objects.first()
+    return cfg.company_name if cfg else "Alphabet-777"
+
+
 def send_otp(user):
     code = f"{secrets.randbelow(10**6):06d}"
     EmailOTP.objects.update_or_create(
@@ -77,22 +78,23 @@ def send_otp(user):
         },
     )
     conn, sender = mail_connection()
-    sender = formataddr(("Chat Support", parseaddr(sender or settings.DEFAULT_FROM_EMAIL)[1]))
+    company = company_name()
+    sender = formataddr((company, parseaddr(sender or settings.DEFAULT_FROM_EMAIL)[1]))
     html = format_html(
         '<div style="background:#f3f5f9;padding:32px 16px;font-family:Arial,sans-serif;color:#172033">'
         '<div style="max-width:480px;margin:auto;background:white;border-radius:12px;padding:32px">'
-        '<h2 style="margin-top:0">Chat Support</h2><h1 style="font-size:24px">Verify your email</h1>'
-        '<p>Hello {},</p><p>Welcome to Chat Support. Enter the code below to verify your email address.</p>'
+        '<h2 style="margin-top:0">{}</h2><h1 style="font-size:24px">Verify your email</h1>'
+        '<p>Hello {},</p><p>Welcome to {}. Enter the code below to verify your email address.</p>'
         '<div style="background:#eef2ff;padding:20px;text-align:center;font-size:32px;letter-spacing:8px;font-weight:bold">{}</div>'
         '<p>This code expires in <strong>10 minutes</strong>. You can request a new code after 1 minute.</p>'
         '<p>Do not share this code with anyone. If you did not create an account, you can ignore this email.</p>'
         '<hr style="border:0;border-top:1px solid #e5e7eb"><p style="font-size:12px;color:#64748b">'
-        'This is an automated message from Chat Support.</p></div></div>', user.username, code)
+        'This is an automated message from {}.</p></div></div>', company, user.username, company, code, company)
     send_mail(
-        "Verify your email | Chat Support",
-        f"Hello {user.username},\n\nYour Chat Support verification code is: {code}\n\n"
+        f"Verify your email | {company}",
+        f"Hello {user.username},\n\nYour {company} verification code is: {code}\n\n"
         "This code expires in 10 minutes. You can request a new code after 1 minute.\n\n"
-        "Do not share this code. If you did not create an account, ignore this email.\n\nChat Support",
+        f"Do not share this code. If you did not create an account, ignore this email.\n\n{company}",
         sender,
         [user.email],
         connection=conn,
@@ -106,7 +108,8 @@ def cleanup_old_messages():
 
 def user_data(user):
     token, _ = Token.objects.get_or_create(user=user)
-    return { "id" : user.pk, "token" : token.key, "username" : user.username, "is_admin" : user.is_staff }
+    return { "id" : user.pk, "token" : token.key, "username" : user.username,
+             "is_admin" : user.is_staff, "is_superuser" : user.is_superuser }
 
 def message_data(m):
     return { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
@@ -119,15 +122,18 @@ def conversation_data(c):
     return { "id" : c.id, "customer" : c.customer.username, "customer_id" : c.customer_id,
              "is_open" : c.is_open, "last" : last.text if last else "" }
 
-def broadcast(chat, message):
-    event = { "type" : "chat.update", "data" : {
-        "conversation" : conversation_data(chat),
-        "message" : message_data(message) if message else None,
-    }}
-
+def broadcast_data(chat, data):
+    event = { "type" : "chat.update", "data" : data }
     layer = get_channel_layer()
     for group in ("admins", f"user_{chat.customer_id}"):
         async_to_sync(layer.group_send)(group, event)
+
+
+def broadcast(chat, message):
+    broadcast_data(chat, {
+        "conversation" : conversation_data(chat),
+        "message" : message_data(message) if message else None,
+    })
 
 
 def send_push(user, chat):
@@ -282,7 +288,8 @@ def messages(request, pk):
     chat = get_object_or_404(chats, pk=pk)
 
     if request.method == "GET":
-        return Response([message_data(m) for m in chat.messages.all()])
+        visible = chat.messages.exclude(hidden_for=request.user)
+        return Response([message_data(m) for m in visible])
 
     text = str(request.data.get("text", "")).strip()
     image = request.FILES.get("image")
@@ -319,10 +326,29 @@ def conversation_detail(request, pk):
     return Response(conversation_data(chat))
 
 
-@api_view(["PATCH"])
+@api_view(["PATCH", "DELETE"])
 @permission_classes([IsAdminUser])
 def edit_message(request, pk):
     message = get_object_or_404(Message, pk=pk)
+    if request.method == "DELETE":
+        if not request.user.is_superuser:
+            # Staff "delete for me" — hidden only for that staff member.
+            message.hidden_for.add(request.user)
+            return Response(status=204)
+        chat = message.conversation
+        message_id = message.pk
+        if message.image:
+            message.image.delete(save=False)
+        message.delete()
+        try:
+            broadcast_data(chat, {
+                "conversation" : conversation_data(chat),
+                "message_deleted" : { "id" : message_id, "conversation" : chat.pk },
+            })
+        except Exception:
+            logger.exception("Failed to broadcast deletion of message %s", message_id)
+        return Response(status=204)
+
     text = str(request.data.get("text", "")).strip()
     if not text or len(text) > 2000:
         return Response({ "error" : "A message must have 1 to 2000 characters." }, status=400)
@@ -342,8 +368,7 @@ def admin_user_data(u):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def site_config(request):
-    cfg = CompanyConfig.objects.first()
-    return Response({ "company_name" : cfg.company_name if cfg else "Chat Support" })
+    return Response({ "company_name" : company_name() })
 
 
 @api_view(["GET"])
@@ -392,27 +417,6 @@ def favorite_customer(request, pk):
     transaction.on_commit(lambda: async_to_sync(get_channel_layer().group_send)("admins", event))
     return Response(event["data"]["favorite"])
 
-
-@api_view(["GET"])
-def favorite_games(request):
-    if request.user.is_staff:
-        return Response({"error": "Favorite games are only available to customers."}, status=403)
-    return Response(list(request.user.favorite_games.values_list("game_key", flat=True)))
-
-
-@api_view(["PUT", "DELETE"])
-@transaction.atomic
-def favorite_game(request, game_key):
-    if request.user.is_staff:
-        return Response({"error": "Favorite games are only available to customers."}, status=403)
-    if game_key not in GAME_KEYS:
-        return Response({"error": "Unknown game."}, status=404)
-    favorite = request.method == "PUT"
-    if favorite:
-        FavoriteGame.objects.get_or_create(user=request.user, game_key=game_key)
-    else:
-        FavoriteGame.objects.filter(user=request.user, game_key=game_key).delete()
-    return Response({"game_key": game_key, "is_favorite": favorite})
 
 
 @api_view(["GET", "POST"])

@@ -6,7 +6,7 @@ import { api } from "./api";
 
 export default function App() {
   const [user, setUser] = useState(() => JSON.parse(sessionStorage.getItem("user") || "null"));
-  const [company, setCompany] = useState("Chat Support");
+  const [company, setCompany] = useState("Alphabet-777");
 
   useEffect(() => {
     api("config/")

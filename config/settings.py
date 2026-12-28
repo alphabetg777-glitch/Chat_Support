@@ -163,7 +163,7 @@ MAILERS = {
     },
 }
 
-DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "Chat Support <alphabetg777@13285653.brevosend.com>")
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "Alphabet-777 <alphabetg777@13285653.brevosend.com>")
 
 if os.environ.get("EMAIL_HOST"):
     MAILERS["default"] = {

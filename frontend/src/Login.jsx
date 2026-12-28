@@ -5,7 +5,7 @@ import OtpInput from "./components/OtpInput";
 
 const RESEND_SECONDS = 60;
 
-export default function Login({ onLogin, company = "Chat Support" }) {
+export default function Login({ onLogin, company = "Alphabet-777" }) {
     const [mode, setMode] = useState("login"); // login | register | otp
     const [busy, setBusy] = useState(false);
     const [showPw, setShowPw] = useState(false);

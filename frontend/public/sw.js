@@ -1,8 +1,8 @@
-/* Chat Support service worker — app-shell caching, offline fallback,
+/* Alphabet-777 service worker — app-shell caching, offline fallback,
    and Web Push handling.
    Never caches /api, /ws, /admin, or any user-specific data. */
 
-const CACHE = "chatsupport-v1";
+const CACHE = "alphabet777-v1";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest",
                    "/icons/icon-192.png", "/icons/icon-512.png"];
 
@@ -56,7 +56,7 @@ self.addEventListener("push", (e) => {
   let data = {};
   try { data = e.data ? e.data.json() : {}; } catch { /* keep defaults */ }
   e.waitUntil(
-    self.registration.showNotification(data.title || "Chat Support", {
+    self.registration.showNotification(data.title || "Alphabet-777", {
       body: data.body || "You have a new message.",
       icon: data.icon || "/icons/icon-192.png",
       badge: "/icons/icon-192.png",

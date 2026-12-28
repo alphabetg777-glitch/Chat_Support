@@ -20,7 +20,7 @@ function timeLabel(iso) {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-export default function ChatPanel({ user, conversation, messages, onSend, onEdit, onBack, onToggleOpen, online, onClose }) {
+export default function ChatPanel({ user, conversation, messages, onSend, onEdit, onDelete, onBack, onToggleOpen, online, onClose }) {
   const [draft, setDraft] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
@@ -186,6 +186,9 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
                           {m.edited && <span>· edited</span>}
                           {user.is_admin && m.text && (
                             <button className="msg-edit" onClick={() => startEdit(m)}>edit</button>
+                          )}
+                          {user.is_admin && onDelete && (
+                            <button className="msg-delete" onClick={() => onDelete(m.id)}>delete</button>
                           )}
                         </span>
                       </>

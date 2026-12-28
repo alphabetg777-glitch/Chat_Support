@@ -10,6 +10,15 @@ import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./p
 
 export default function Dashboard({ user, company, onLogout }) {
   const [tab, setTab] = useState("chat");
+  const [chatOpen, setChatOpen] = useState(false);
+  const [pageVisible, setPageVisible] = useState(!document.hidden);
+  const [chatError, setChatError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [favoriteIds, setFavoriteIds] = useState(new Set());
+  const [favoritePending, setFavoritePending] = useState(new Set());
+  const launcherRef = useRef(null);
+  const widgetRef = useRef(null);
+  const viewingRef = useRef(null);
   const [chats, setChats] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -23,9 +32,71 @@ export default function Dashboard({ user, company, onLogout }) {
   const wsRef = useRef(null);
   const toast = useToast();
 
+  const viewingId = pageVisible && (user.is_admin ? tab === "chat" : chatOpen) ? activeId : null;
+
   useEffect(() => {
     activeRef.current = activeId;
-  }, [activeId]);
+    viewingRef.current = viewingId;
+  }, [activeId, viewingId]);
+
+  useEffect(() => {
+    const update = () => {
+      setPageVisible(!document.hidden);
+      if (!document.hidden && (user.is_admin ? tab === "chat" : chatOpen) && activeId) {
+        setUnread((u) => ({ ...u, [activeId]: 0 }));
+      }
+    };
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, [activeId, chatOpen, tab, user.is_admin]);
+
+  function openChat() {
+    setChatOpen(true);
+    if (activeId) setUnread((u) => ({ ...u, [activeId]: 0 }));
+  }
+
+  function closeChat() {
+    setChatOpen(false);
+    launcherRef.current?.focus();
+  }
+
+  useEffect(() => {
+    if (chatOpen) widgetRef.current?.focus();
+  }, [chatOpen]);
+
+  function updateFavorite({ customer_id, is_favorite }) {
+    setFavoriteIds((prev) => {
+      const next = new Set(prev);
+      if (is_favorite) next.add(customer_id);
+      else next.delete(customer_id);
+      return next;
+    });
+  }
+
+  async function toggleFavorite(id) {
+    if (favoritePending.has(id)) return;
+    setFavoritePending((prev) => new Set(prev).add(id));
+    try {
+      updateFavorite(await api(`users/${id}/favorite/`, {
+        token: user.token, method: favoriteIds.has(id) ? "DELETE" : "PUT",
+      }));
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setFavoritePending((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  useEffect(() => {
+    if (!user.is_admin) return;
+    api("favorites/", { token: user.token })
+      .then((ids) => setFavoriteIds(new Set(ids)))
+      .catch((e) => toast(e.message, "error"));
+  }, [user, toast]);
 
   function select(id) {
     setUnread((u) => ({ ...u, [id]: 0 }));
@@ -38,14 +109,17 @@ export default function Dashboard({ user, company, onLogout }) {
   useEffect(() => {
     api("conversations/", { token: user.token })
       .then((list) => {
+        setChatError("");
         setChats(list);
         const want = Number(new URLSearchParams(location.search).get("conv"));
-        if (want && list.some((c) => c.id === want)) select(want);
-        else if (!user.is_admin && list.length) select(list[0].id);
+        if (want && list.some((c) => c.id === want)) {
+          select(want);
+          if (!user.is_admin) setChatOpen(true);
+        } else if (!user.is_admin && list.length) select(list[0].id);
       })
-      .catch((e) => toast(e.message, "error"));
+      .catch((e) => { setChatError(e.message); toast(e.message, "error"); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user]);
+  }, [user, loadAttempt]);
 
   useEffect(() => {
     if (pushSupported) getPushState().then(setPushState).catch(() => {});
@@ -64,9 +138,9 @@ export default function Dashboard({ user, company, onLogout }) {
   useEffect(() => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ viewing: activeId }));
+      ws.send(JSON.stringify({ viewing: viewingId }));
     }
-  }, [activeId]);
+  }, [viewingId]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -86,7 +160,7 @@ export default function Dashboard({ user, company, onLogout }) {
     wsRef.current = ws;
     ws.onopen = () => {
       ws.send(JSON.stringify({ token: user.token }));
-      if (activeRef.current) ws.send(JSON.stringify({ viewing: activeRef.current }));
+      ws.send(JSON.stringify({ viewing: viewingRef.current }));
     };
     ws.onmessage = (ev) => {
       const data = JSON.parse(ev.data);
@@ -107,6 +181,11 @@ export default function Dashboard({ user, company, onLogout }) {
         }
         return;
       }
+      if (data.favorite) {
+        updateFavorite(data.favorite);
+        return;
+      }
+      if (!data.conversation) return;
       if (!data.message) { // status-only update (open/close)
         setChats((prev) => prev.map((c) => (c.id === data.conversation.id ? data.conversation : c)));
         return;
@@ -124,7 +203,8 @@ export default function Dashboard({ user, company, onLogout }) {
           next[i] = data.message;
           return next;
         });
-      } else if (!mine) {
+      }
+      if (!mine && data.message.conversation !== viewingRef.current) {
         setUnread((u) => ({
           ...u,
           [data.message.conversation]: (u[data.message.conversation] || 0) + 1,
@@ -228,7 +308,7 @@ export default function Dashboard({ user, company, onLogout }) {
         </div>
         {user.is_admin && (
           <nav className="tabs">
-            <button className={tab === "chat" ? "active" : ""} onClick={() => setTab("chat")}>Chats</button>
+            <button className={tab === "chat" ? "active" : ""} onClick={() => { setTab("chat"); if (activeId) setUnread((u) => ({ ...u, [activeId]: 0 })); }}>Chats</button>
             <button className={tab === "users" ? "active" : ""} onClick={() => setTab("users")}>Users</button>
           </nav>
         )}
@@ -250,10 +330,12 @@ export default function Dashboard({ user, company, onLogout }) {
         </div>
       </header>
 
-      {tab === "chat" && (
+      {!user.is_admin && <main className="customer-home"><span className="eyebrow">YOUR PRIVATE SPACE</span><h2>Dashboard</h2></main>}
+
+      {user.is_admin && tab === "chat" && (
         <div className={activeId ? "chat mobile-open" : "chat"}>
           {user.is_admin ? (
-            <ConversationList chats={chats} activeId={activeId} unread={unread} online={online} onSelect={select} />
+            <ConversationList chats={chats} activeId={activeId} unread={unread} online={online} onSelect={select} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />
           ) : null}
           {active ? (
             <ChatPanel
@@ -276,7 +358,28 @@ export default function Dashboard({ user, company, onLogout }) {
         </div>
       )}
 
-      {tab === "users" && user.is_admin && <UsersPanel user={user} />}
+      {tab === "users" && user.is_admin && <UsersPanel user={user} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />}
+
+      {!user.is_admin && (
+        <>
+          <section className="support-widget" id="support-chat" hidden={!chatOpen} ref={widgetRef} tabIndex={-1} aria-label="Chat with support" onKeyDown={(e) => { if (e.key === "Escape") closeChat(); }}>
+            {active ? (
+              <ChatPanel user={user} conversation={active} messages={messages} onSend={send} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
+            ) : (
+              <div className="widget-loading">
+                <button className="icon-btn widget-close" onClick={closeChat} aria-label="Close support chat">×</button>
+                <p role="status">{chatError || "Connecting to support…"}</p>
+                {chatError && <button className="btn btn-outline" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>}
+              </div>
+            )}
+          </section>
+          <button className="support-launcher" ref={launcherRef} aria-expanded={chatOpen} aria-controls="support-chat" onClick={() => chatOpen ? closeChat() : openChat()}>
+            <span className={supportOnline ? "dot on" : "dot"} />
+            {chatOpen ? "Minimize chat" : "Chat with support"}
+            {unread[activeId] > 0 && <span className="unread" aria-label={`${unread[activeId]} unread messages`}>{unread[activeId]}</span>}
+          </button>
+        </>
+      )}
 
       {confirmLogout && (
         <Modal

@@ -35,6 +35,11 @@ class CompanyConfig(models.Model):
         return "Company branding"
 
 
+class FavoriteCustomer(models.Model):
+    customer = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                                    related_name="shared_favorite")
+
+
 class PushSubscription(models.Model):
     """Web Push subscription registered by a browser/device for a user."""
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="push_subscriptions")

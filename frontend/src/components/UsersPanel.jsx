@@ -4,9 +4,10 @@ import { useToast } from "./Toast";
 import Avatar from "./Avatar";
 import Modal from "./Modal";
 
-export default function UsersPanel({ user }) {
+export default function UsersPanel({ user, favoriteIds, favoritePending, onFavorite }) {
   const [allUsers, setAllUsers] = useState([]);
   const [q, setQ] = useState("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [toDelete, setToDelete] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -48,7 +49,11 @@ export default function UsersPanel({ user }) {
   }
 
   const filtered = allUsers.filter((u) =>
-    `${u.username} ${u.email}`.toLowerCase().includes(q.trim().toLowerCase())
+    `${u.username} ${u.email}`.toLowerCase().includes(q.trim().toLowerCase()) && (!favoritesOnly || favoriteIds.has(u.id))
+  );
+
+  const favoriteButton = (u) => !u.is_admin && (
+    <button className="favorite-star" aria-pressed={favoriteIds.has(u.id)} aria-label={`${favoriteIds.has(u.id) ? "Unfavorite" : "Favorite"} ${u.username}`} disabled={favoritePending.has(u.id)} onClick={() => onFavorite(u.id)}>{favoriteIds.has(u.id) ? "★" : "☆"}</button>
   );
 
   const badges = (u) => (
@@ -74,6 +79,11 @@ export default function UsersPanel({ user }) {
         <button className="btn btn-primary btn-sm" onClick={() => setShowAdd((s) => !s)}>
           {showAdd ? "Close" : "+ Add user"}
         </button>
+      </div>
+
+      <div className="favorite-filters" aria-label="Customer filters">
+        <button aria-pressed={!favoritesOnly} onClick={() => setFavoritesOnly(false)}>All customers</button>
+        <button aria-pressed={favoritesOnly} onClick={() => setFavoritesOnly(true)}>Favorites</button>
       </div>
 
       {showAdd && (
@@ -106,6 +116,7 @@ export default function UsersPanel({ user }) {
               <td><span className={`badge ${u.is_admin ? "badge-admin" : "badge-closed"}`}>{u.is_admin ? "Admin" : "Customer"}</span></td>
               <td><span className={`badge ${u.is_active ? "badge-open" : "badge-closed"}`}>{u.is_active ? "active" : "unverified"}</span></td>
               <td>
+                {favoriteButton(u)}
                 {u.id !== user.id && !u.is_admin && (
                   <button className="btn btn-outline-danger btn-sm" onClick={() => setToDelete(u)}>Delete</button>
                 )}
@@ -124,6 +135,7 @@ export default function UsersPanel({ user }) {
               <div className="email">{u.email || "—"}</div>
               {badges(u)}
             </div>
+            {favoriteButton(u)}
             {u.id !== user.id && !u.is_admin && (
               <button className="btn btn-outline-danger btn-sm" onClick={() => setToDelete(u)}>Delete</button>
             )}

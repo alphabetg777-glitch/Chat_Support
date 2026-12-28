@@ -16,7 +16,7 @@ function timeLabel(iso) {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-export default function ChatPanel({ user, conversation, messages, onSend, onEdit, onBack, onToggleOpen, online }) {
+export default function ChatPanel({ user, conversation, messages, onSend, onEdit, onBack, onToggleOpen, online, onClose }) {
   const [draft, setDraft] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
@@ -27,7 +27,8 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
   const fileRef = useRef(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const container = bottomRef.current?.parentElement;
+    if (container) container.scrollTop = container.scrollHeight;
   }, [messages]);
 
   function submit(e) {
@@ -101,6 +102,7 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
             {conversation?.is_open ? "Conversation open" : "Conversation closed"}
           </small>
         </div>
+        {onClose && <button className="icon-btn" onClick={onClose} aria-label="Minimize support chat">×</button>}
         {onToggleOpen && (
           <button className="btn btn-outline btn-sm" onClick={onToggleOpen}>
             {conversation?.is_open ? "Close chat" : "Reopen chat"}

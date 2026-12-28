@@ -32,7 +32,7 @@ from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from pywebpush import WebPushException, webpush
 
-from .models import CompanyConfig, Conversation, EmailOTP, MailConfig, Message, PushSubscription
+from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +362,28 @@ def push_unsubscribe(request):
     endpoint = str(request.data.get("endpoint", ""))
     PushSubscription.objects.filter(user=request.user, endpoint=endpoint).delete()
     return Response(status=204)
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+def favorites(request):
+    return Response(list(FavoriteCustomer.objects.filter(customer__is_staff=False)
+                         .values_list("customer_id", flat=True)))
+
+
+@api_view(["PUT", "DELETE"])
+@permission_classes([IsAdminUser])
+@transaction.atomic
+def favorite_customer(request, pk):
+    customer = get_object_or_404(User.objects.select_for_update(), pk=pk, is_staff=False)
+    favorite = request.method == "PUT"
+    if favorite:
+        FavoriteCustomer.objects.get_or_create(customer=customer)
+    else:
+        FavoriteCustomer.objects.filter(customer=customer).delete()
+    event = {"type": "chat.update", "data": {"favorite": {"customer_id": customer.pk, "is_favorite": favorite}}}
+    transaction.on_commit(lambda: async_to_sync(get_channel_layer().group_send)("admins", event))
+    return Response(event["data"]["favorite"])
 
 
 @api_view(["GET", "POST"])

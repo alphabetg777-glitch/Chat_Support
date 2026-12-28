@@ -87,3 +87,62 @@ class VerificationTests(TestCase):
         response = self.client.post("/api/verify/", {"username": "customer", "code": "123456"}, format="json")
         self.assertEqual(response.status_code, 400)
         self.assertTrue(response.data["expired"])
+
+
+class FavoritePrivacyTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user("customer", email="customer@example.com")
+        self.staff = User.objects.create_user("staff", email="private@example.com", is_staff=True)
+        self.other = User.objects.create_user("other", email="other-private@example.com", is_staff=True)
+        self.root = User.objects.create_superuser("root", email="root@example.com", password="test")
+        self.client = APIClient()
+        self.url = f"/api/users/{self.customer.pk}/favorite/"
+
+    def test_requires_staff(self):
+        for user in (None, self.customer):
+            self.client.force_authenticate(user=user)
+            self.assertIn(self.client.get("/api/favorites/").status_code, (401, 403))
+            self.assertIn(self.client.put(self.url).status_code, (401, 403))
+            self.assertIn(self.client.delete(self.url).status_code, (401, 403))
+
+    def test_shared_idempotent_favorites(self):
+        from .models import FavoriteCustomer
+        self.client.force_authenticate(user=self.staff)
+        with patch("chat.views.get_channel_layer") as layer, self.captureOnCommitCallbacks(execute=True):
+            from unittest.mock import AsyncMock
+            layer.return_value.group_send = AsyncMock()
+            self.assertEqual(self.client.put(self.url).status_code, 200)
+        self.assertEqual(layer.return_value.group_send.call_args.args[0], "admins")
+        self.client.put(self.url)
+        self.assertEqual(FavoriteCustomer.objects.count(), 1)
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.get("/api/favorites/").data, [self.customer.pk])
+        self.client.delete(self.url)
+        self.client.delete(self.url)
+        self.assertEqual(FavoriteCustomer.objects.count(), 0)
+        self.client.put(self.url)
+        self.customer.delete()
+        self.assertEqual(FavoriteCustomer.objects.count(), 0)
+
+    def test_staff_cannot_be_favorited(self):
+        self.client.force_authenticate(user=self.staff)
+        self.assertEqual(self.client.put(f"/api/users/{self.other.pk}/favorite/").status_code, 404)
+
+    def test_staff_email_not_in_directory(self):
+        self.client.force_authenticate(user=self.staff)
+        response = self.client.get("/api/users/")
+        self.assertNotIn(self.other.email, response.content.decode())
+        self.assertNotIn(self.root.email, response.content.decode())
+        self.assertIn(self.customer.email, response.content.decode())
+
+    def test_admin_privacy_even_with_model_permissions(self):
+        from django.contrib.auth.models import Permission
+        self.staff.user_permissions.add(*Permission.objects.filter(content_type__app_label="auth", content_type__model="user"))
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get("/admin/auth/user/").status_code, 403)
+        self.assertEqual(self.client.get(f"/admin/auth/user/{self.other.pk}/change/").status_code, 403)
+        self.assertEqual(self.client.get("/admin/auth/user/add/").status_code, 403)
+        self.client.force_login(self.root)
+        response = self.client.get("/admin/auth/user/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.other.email)

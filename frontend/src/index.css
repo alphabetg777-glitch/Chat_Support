@@ -1,24 +1,25 @@
 /* ---- Design tokens ---- */
 
 :root {
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: #eef2ff;
-  --accent-border: #c7d2fe;
-  --text: #111827;
-  --text-2: #6b7280;
-  --text-3: #9ca3af;
-  --bg: #f3f4f6;
-  --surface: #ffffff;
-  --border: #e5e7eb;
-  --success: #059669;
-  --success-bg: #ecfdf5;
-  --danger: #dc2626;
-  --danger-bg: #fef2f2;
+  color-scheme: dark;
+  --accent: #e6c36a;
+  --accent-hover: #f4d992;
+  --accent-soft: #292416;
+  --accent-border: #66532b;
+  --text: #f5f0e5;
+  --text-2: #c0b9aa;
+  --text-3: #a49d90;
+  --bg: #0d0e10;
+  --surface: #17181c;
+  --border: #34332f;
+  --success: #75d5a0;
+  --success-bg: #16352a;
+  --danger: #f08080;
+  --danger-bg: #3b2024;
   --radius: 12px;
   --radius-sm: 8px;
-  --shadow: 0 1px 3px rgb(0 0 0 / 0.07), 0 1px 2px rgb(0 0 0 / 0.04);
-  --shadow-lg: 0 10px 25px -5px rgb(0 0 0 / 0.1), 0 4px 10px -5px rgb(0 0 0 / 0.06);
+  --shadow: 0 4px 24px rgb(0 0 0 / 0.22);
+  --shadow-lg: 0 16px 60px rgb(0 0 0 / 0.55);
 }
 
 * {
@@ -83,7 +84,7 @@ textarea {
 
 .btn-primary {
   background: var(--accent);
-  color: #fff;
+  color: #17140c;
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -101,8 +102,8 @@ textarea {
 }
 
 .btn-danger {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 .btn-outline {
@@ -122,8 +123,8 @@ textarea {
 }
 
 .btn-outline-danger:hover:not(:disabled) {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 .btn-sm {
@@ -194,15 +195,15 @@ textarea {
 }
 
 .icon-btn:hover {
-  background: rgb(0 0 0 / 0.06);
+  background: var(--accent-soft);
   color: var(--text);
 }
 
 .spinner {
   width: 14px;
   height: 14px;
-  border: 2px solid rgb(255 255 255 / 0.4);
-  border-top-color: #fff;
+  border: 2px solid rgb(23 20 12 / 0.3);
+  border-top-color: #17140c;
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
 }
@@ -219,6 +220,7 @@ textarea {
   position: fixed;
   bottom: 20px;
   right: 20px;
+  max-width: min(380px, calc(100vw - 32px));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -240,8 +242,8 @@ textarea {
 }
 
 .toast.error {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 @keyframes toast-in {
@@ -308,8 +310,9 @@ textarea {
   flex-direction: column;
   justify-content: center;
   padding: 48px 56px;
-  background: linear-gradient(150deg, #4f46e5 0%, #7c3aed 55%, #2563eb 100%);
-  color: #fff;
+  background: radial-gradient(ellipse at top left, #4d3b1b66, transparent 65%), linear-gradient(150deg, #1b1914, #0d0e10);
+  color: var(--accent);
+  border-right: 1px solid var(--accent-border);
 }
 
 .auth-brand .logo {
@@ -509,7 +512,7 @@ textarea {
 
 .tabs button.active {
   background: var(--accent);
-  color: #fff;
+  color: #17140c;
 }
 
 /* ---- Chat layout ---- */
@@ -621,7 +624,7 @@ textarea {
   padding: 0 6px;
   border-radius: 999px;
   background: var(--accent);
-  color: #fff;
+  color: #17140c;
   font-size: 12px;
   font-weight: 600;
   display: inline-flex;
@@ -680,8 +683,9 @@ textarea {
   padding-top: calc(8px + env(safe-area-inset-top));
   padding-left: calc(16px + env(safe-area-inset-left));
   padding-right: calc(16px + env(safe-area-inset-right));
-  background: var(--accent);
-  color: #fff;
+  background: #111216;
+  color: var(--accent);
+  border-bottom: 1px solid var(--accent-border);
 }
 
 .logo-round {
@@ -693,7 +697,8 @@ textarea {
 .topbar-name {
   font-weight: 700;
   font-size: 15px;
-  color: #fff;
+  color: var(--accent);
+  letter-spacing: 0.08em;
 }
 
 /* ---- Image messages ---- */
@@ -835,7 +840,7 @@ textarea {
 
 .msg-row.own .msg {
   background: var(--accent);
-  color: #fff;
+  color: #17140c;
   border-bottom-right-radius: 4px;
 }
 
@@ -878,6 +883,8 @@ textarea {
   border: 1px solid var(--accent-border);
   border-radius: 8px;
   resize: none;
+  background: var(--surface);
+  color: var(--text);
 }
 
 .msg-edit-box .row {
@@ -905,6 +912,8 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 20px;
   resize: none;
+  min-width: 0;
+  background: var(--bg);
   max-height: 140px;
   line-height: 1.4;
 }
@@ -926,7 +935,7 @@ textarea {
   border: none;
   border-radius: 50%;
   background: var(--accent);
-  color: #fff;
+  color: #17140c;
   font-size: 17px;
   display: inline-flex;
   align-items: center;
@@ -1212,6 +1221,229 @@ textarea {
   .toast-stack {
     left: 12px;
     right: 12px;
-    bottom: 12px;
+    bottom: 82px;
+  }
+}
+
+.auth-brand .tagline {
+  color: var(--text-2);
+}
+
+.auth-main {
+  background: radial-gradient(ellipse at bottom right, #e6c36a08, transparent 65%);
+}
+
+.auth-form h1, .customer-home h2 {
+  font-family: Georgia, serif;
+  font-weight: 500;
+}
+
+.customer-home {
+  flex: 1;
+  padding: 40px 12px;
+}
+
+.customer-home h2 {
+  margin: 12px 0;
+  font-size: clamp(30px, 5vw, 44px);
+}
+
+.eyebrow {
+  color: var(--accent);
+  font-size: 11px;
+  letter-spacing: 0.22em;
+}
+
+.convo {
+  padding: 4px;
+  gap: 0;
+}
+
+.convo-select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  border-radius: 8px;
+}
+
+.convo .preview {
+  display: block;
+}
+
+.favorite-star {
+  border: 0;
+  border-radius: 8px;
+  min-width: 40px;
+  min-height: 40px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 23px;
+  flex-shrink: 0;
+}
+
+.favorite-star[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.favorite-star:hover, .favorite-filters button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.favorite-star:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.favorite-filters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.favorite-filters button {
+  background: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  min-height: 40px;
+}
+
+.support-launcher {
+  position: fixed;
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  right: calc(24px + env(safe-area-inset-right));
+  z-index: 61;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 12px 20px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: linear-gradient(120deg, #f0d68c, #caa34c);
+  color: #17140c;
+  font-weight: 700;
+  box-shadow: 0 4px 28px #b08b3026;
+}
+
+.support-launcher .dot {
+  background: #5b5546;
+}
+
+.support-launcher .dot.on {
+  background: #166434;
+}
+
+.support-launcher .unread {
+  background: #17140c;
+  color: var(--accent);
+}
+
+.support-widget {
+  position: fixed;
+  bottom: calc(88px + env(safe-area-inset-bottom));
+  right: calc(24px + env(safe-area-inset-right));
+  width: min(400px, calc(100vw - 32px));
+  height: min(580px, calc(100dvh - 112px - env(safe-area-inset-bottom)));
+  display: flex;
+  border: 1px solid var(--accent-border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  z-index: 60;
+}
+
+.support-widget[hidden] {
+  display: none;
+}
+
+.chat-main, .messages {
+  min-height: 0;
+}
+
+.messages {
+  overscroll-behavior: contain;
+}
+
+.support-widget .chat-head, .support-widget .composer {
+  flex-shrink: 0;
+}
+
+.support-widget .chat-head {
+  padding: 12px;
+}
+
+.support-widget .chat-head small {
+  font-size: 11px;
+}
+
+.widget-loading {
+  position: relative;
+  margin: auto;
+  padding: 30px;
+}
+
+.widget-close {
+  position: absolute;
+  top: 0;
+  right: 4px;
+}
+
+.support-widget .icon-btn {
+  min-width: 40px;
+  min-height: 40px;
+  font-size: 24px;
+}
+
+.user-card .email {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 768px) {
+  .user-card {
+    flex-wrap: wrap;
+  }
+
+  .users-toolbar {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 480px) {
+  .support-widget {
+    left: 8px;
+    right: 8px;
+    width: auto;
+    bottom: calc(80px + env(safe-area-inset-bottom));
+    height: calc(100dvh - 96px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+
+  .support-launcher {
+    right: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+
+  .support-widget .composer {
+    padding: 10px;
+    gap: 6px;
+  }
+
+  .support-widget textarea {
+    font-size: 16px;
+  }
+
+  .customer-home {
+    padding: 30px 12px;
   }
 }

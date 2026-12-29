@@ -18,3 +18,6 @@ frontend/dist/
 # Misc
 *.pem
 .DS_Store
+
+# Local-only docs
+SERVER.md

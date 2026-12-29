@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import Avatar from "./Avatar";
 import { useToast } from "./Toast";
 
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_SIZE = 20 * 1024 * 1024;
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 function dayLabel(iso) {
@@ -62,7 +62,7 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
       return;
     }
     if (f.size > MAX_IMAGE_SIZE) {
-      toast("Images can be up to 5 MB.", "error");
+      toast("Images can be up to 20 MB.", "error");
       return;
     }
     setImage(f);
@@ -212,7 +212,7 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
 
       <form className="composer" onSubmit={submit}>
         <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden onChange={pick} />
-        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach photo" disabled={sending}>📎</button>
+        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach image" disabled={sending}>🖼️</button>
         <textarea
           ref={boxRef}
           rows={1}

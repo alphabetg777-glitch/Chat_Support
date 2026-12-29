@@ -6,9 +6,10 @@ import ConversationList from "./components/ConversationList";
 import ChatPanel from "./components/ChatPanel";
 import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
+import PromoPopup from "./components/PromoPopup";
 import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./push";
 
-export default function Dashboard({ user, company, onLogout }) {
+export default function Dashboard({ user, company, onLogout, onShowAuth }) {
   const [tab, setTab] = useState("chat");
   const [chatOpen, setChatOpen] = useState(false);
   const [pageVisible, setPageVisible] = useState(!document.hidden);
@@ -29,6 +30,7 @@ export default function Dashboard({ user, company, onLogout }) {
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
+  const [promoDismissed, setPromoDismissed] = useState(() => sessionStorage.getItem("promo-dismissed") === "1");
   const activeRef = useRef(null);
   const wsRef = useRef(null);
   const toast = useToast();
@@ -46,7 +48,7 @@ const GAMES = [
   { key: "ding-ding", name: "Ding Ding", url: "https://play.dingdinghouse.com/", tagline: "Social game library", initials: "DD", image: "https://back.checkmysweep.com/storage/uploads/games/2af11a54c9da26439fe1801b3e4c8ac2.jpg" },
 ];
 
-  const viewingId = pageVisible && (user.is_admin ? tab === "chat" : chatOpen) ? activeId : null;
+  const viewingId = pageVisible && (user?.is_admin ? tab === "chat" : chatOpen) ? activeId : null;
 
   useEffect(() => {
     activeRef.current = activeId;
@@ -56,13 +58,13 @@ const GAMES = [
   useEffect(() => {
     const update = () => {
       setPageVisible(!document.hidden);
-      if (!document.hidden && (user.is_admin ? tab === "chat" : chatOpen) && activeId) {
+      if (!document.hidden && (user?.is_admin ? tab === "chat" : chatOpen) && activeId) {
         setUnread((u) => ({ ...u, [activeId]: 0 }));
       }
     };
     document.addEventListener("visibilitychange", update);
     return () => document.removeEventListener("visibilitychange", update);
-  }, [activeId, chatOpen, tab, user.is_admin]);
+  }, [activeId, chatOpen, tab, user?.is_admin]);
 
   function openChat() {
     setChatOpen(true);
@@ -72,6 +74,11 @@ const GAMES = [
   function closeChat() {
     setChatOpen(false);
     launcherRef.current?.focus();
+  }
+
+  function dismissPromo() {
+    sessionStorage.setItem("promo-dismissed", "1");
+    setPromoDismissed(true);
   }
 
   useEffect(() => {
@@ -106,7 +113,7 @@ const GAMES = [
   }
 
   useEffect(() => {
-    if (!user.is_admin) return;
+    if (!user?.is_admin) return;
     api("favorites/", { token: user.token })
       .then((ids) => setFavoriteIds(new Set(ids)))
       .catch((e) => toast(e.message, "error"));
@@ -121,6 +128,7 @@ const GAMES = [
   }
 
   useEffect(() => {
+    if (!user) return;
     api("conversations/", { token: user.token })
       .then((list) => {
         setChatError("");
@@ -136,8 +144,8 @@ const GAMES = [
   }, [user, loadAttempt]);
 
   useEffect(() => {
-    if (pushSupported) getPushState().then(setPushState).catch(() => {});
-  }, []);
+    if (user && pushSupported) getPushState().then(setPushState).catch(() => {});
+  }, [user]);
 
   useEffect(() => {
     function onPrompt(e) {
@@ -157,7 +165,7 @@ const GAMES = [
   }, [viewingId]);
 
   useEffect(() => {
-    if (!activeId) return;
+    if (!user || !activeId) return;
     let cancelled = false;
     api(`conversations/${activeId}/messages/`, { token: user.token })
       .then((list) => !cancelled && setMessages(list))
@@ -169,6 +177,7 @@ const GAMES = [
   }, [activeId, user]);
 
   useEffect(() => {
+    if (!user) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${location.host}/ws/chat/`);
     wsRef.current = ws;
@@ -339,17 +348,22 @@ const GAMES = [
       <header className="topbar">
         <img className="logo-round" src="/icons/icon-192.png" alt="" />
         <span className="topbar-name">{company}</span>
+        <div className="topbar-actions">
+          {!user && (
+            <button className="btn btn-primary btn-sm" onClick={() => onShowAuth("login")}>Sign in</button>
+          )}
+        </div>
       </header>
     <div className="dashboard">
       <header className="dash-header">
         <div className="dash-brand">
-          <Avatar name={user.username} size={38} />
+          {user && <Avatar name={user.username} size={38} />}
           <div>
-            <h1>{user.username}</h1>
-            <span className="role">{user.is_admin ? "Support admin" : "Customer"}</span>
+            <h1>{user ? user.username : company}</h1>
+            <span className="role">{user ? (user.is_admin ? "Support admin" : "Customer") : "Guest"}</span>
           </div>
         </div>
-        {user.is_admin && (
+        {user?.is_admin && (
           <nav className="tabs">
             <button className={tab === "chat" ? "active" : ""} onClick={() => { setTab("chat"); if (activeId) setUnread((u) => ({ ...u, [activeId]: 0 })); }}>Chats</button>
             <button className={tab === "users" ? "active" : ""} onClick={() => setTab("users")}>Users</button>
@@ -359,7 +373,7 @@ const GAMES = [
           {installPrompt && (
             <button className="btn btn-outline btn-sm" onClick={() => { installPrompt.prompt(); setInstallPrompt(null); }}>Install app</button>
           )}
-          {pushSupported && pushState !== "unsupported" && (
+          {user && pushSupported && pushState !== "unsupported" && (
             <button
               className={`btn btn-outline btn-sm push-toggle${pushState === "on" ? " on" : ""}`}
               onClick={togglePush}
@@ -369,11 +383,11 @@ const GAMES = [
               {pushState === "denied" ? "🔕" : "🔔"}
             </button>
           )}
-          <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
+          {user && <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>}
         </div>
       </header>
 
-      {!user.is_admin && (
+      {!user?.is_admin && (
         <main className="customer-home">
           <section className="game-section trending-section" aria-labelledby="trending-games">
             <h2 id="trending-games">Top Trending Games</h2>
@@ -390,9 +404,9 @@ const GAMES = [
         </main>
       )}
 
-      {user.is_admin && tab === "chat" && (
+      {user?.is_admin && tab === "chat" && (
         <div className={activeId ? "chat mobile-open" : "chat"}>
-          {user.is_admin ? (
+          {user?.is_admin ? (
             <ConversationList chats={chats} activeId={activeId} unread={unread} online={online} onSelect={select} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />
           ) : null}
           {active ? (
@@ -403,47 +417,55 @@ const GAMES = [
               onSend={send}
               onEdit={editMessage}
               onDelete={setDeleteMessageId}
-              onBack={user.is_admin ? () => setActiveId(null) : null}
-              onToggleOpen={user.is_admin ? toggleOpen : null}
-              online={user.is_admin ? online.has(active.customer_id) : supportOnline}
+              onBack={user?.is_admin ? () => setActiveId(null) : null}
+              onToggleOpen={user?.is_admin ? toggleOpen : null}
+              online={user?.is_admin ? online.has(active.customer_id) : supportOnline}
             />
           ) : (
             <div className="empty">
               <span className="glyph">💬</span>
-              <strong>{user.is_admin ? "Select a conversation" : "Starting your chat…"}</strong>
-              {user.is_admin && <span>Pick a customer conversation from the list.</span>}
+              <strong>{user?.is_admin ? "Select a conversation" : "Starting your chat…"}</strong>
+              {user?.is_admin && <span>Pick a customer conversation from the list.</span>}
             </div>
           )}
         </div>
       )}
 
-      {tab === "users" && user.is_admin && <UsersPanel user={user} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />}
+      {tab === "users" && user?.is_admin && <UsersPanel user={user} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />}
 
-      {!user.is_admin && (
-        <>
-          <section className="support-widget" id="support-chat" hidden={!chatOpen} ref={widgetRef} tabIndex={-1} aria-label="Chat with support" onKeyDown={(e) => { if (e.key === "Escape") closeChat(); }}>
-            {active ? (
-              <ChatPanel user={user} conversation={active} messages={messages} onSend={send} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
-            ) : (
-              <div className="widget-loading">
-                <button className="icon-btn widget-close" onClick={closeChat} aria-label="Close support chat">×</button>
-                <p role="status">{chatError || "Connecting to support…"}</p>
-                {chatError && <button className="btn btn-outline" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>}
-              </div>
-            )}
-          </section>
-          <button className="support-launcher" ref={launcherRef} aria-expanded={chatOpen} aria-controls="support-chat" onClick={() => chatOpen ? closeChat() : openChat()}>
-            <span className={supportOnline ? "dot on" : "dot"} />
-            {chatOpen ? "Minimize chat" : "Chat with support"}
-            {unread[activeId] > 0 && <span className="unread" aria-label={`${unread[activeId]} unread messages`}>{unread[activeId]}</span>}
-          </button>
-        </>
+      {user && !user.is_admin && (
+        <section className="support-widget" id="support-chat" hidden={!chatOpen} ref={widgetRef} tabIndex={-1} aria-label="Chat with support" onKeyDown={(e) => { if (e.key === "Escape") closeChat(); }}>
+          {active ? (
+            <ChatPanel user={user} conversation={active} messages={messages} onSend={send} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
+          ) : (
+            <div className="widget-loading">
+              <button className="icon-btn widget-close" onClick={closeChat} aria-label="Close support chat">×</button>
+              <p role="status">{chatError || "Connecting to support…"}</p>
+              {chatError && <button className="btn btn-outline" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>}
+            </div>
+          )}
+        </section>
+      )}
+
+      {!user?.is_admin && (
+        <button className="support-launcher" ref={launcherRef} aria-expanded={chatOpen} aria-controls="support-chat" onClick={() => user ? (chatOpen ? closeChat() : openChat()) : onShowAuth("login")}>
+          <span className={supportOnline ? "dot on" : "dot"} />
+          {chatOpen ? "Minimize chat" : "Chat with support"}
+          {unread[activeId] > 0 && <span className="unread" aria-label={`${unread[activeId]} unread messages`}>{unread[activeId]}</span>}
+        </button>
+      )}
+
+      {!user && !promoDismissed && (
+        <PromoPopup
+          onClaim={() => { dismissPromo(); onShowAuth("register"); }}
+          onClose={dismissPromo}
+        />
       )}
 
       {deleteMessageId && (
         <Modal
-          title={user.is_superuser ? "Delete message?" : "Remove this message?"}
-          confirmLabel={user.is_superuser ? "Delete" : "Remove for me"}
+          title={user?.is_superuser ? "Delete message?" : "Remove this message?"}
+          confirmLabel={user?.is_superuser ? "Delete" : "Remove for me"}
           danger
           onConfirm={() => {
             const id = deleteMessageId;
@@ -452,7 +474,7 @@ const GAMES = [
           }}
           onClose={() => setDeleteMessageId(null)}
         >
-          {user.is_superuser
+          {user?.is_superuser
             ? "This message and its attachment will be permanently deleted for everyone."
             : "This message will be removed only from your view. The customer will still see it."}
         </Modal>

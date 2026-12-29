@@ -297,11 +297,78 @@ textarea {
   }
 }
 
+/* ---- Promo popup ---- */
+
+.promo {
+  position: relative;
+  background: radial-gradient(ellipse at top left, #4d3b1b66, transparent 65%), var(--surface);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  padding: 28px 24px 24px;
+  width: min(380px, calc(100vw - 32px));
+  text-align: center;
+}
+
+.promo-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  font-size: 22px;
+}
+
+.promo-kicker {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 4px 12px;
+  margin-bottom: 14px;
+}
+
+.promo h3 {
+  margin: 0 0 8px;
+  font-size: 26px;
+  background: linear-gradient(120deg, #f0d68c, #caa34c);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.promo p {
+  margin: 0 0 18px;
+  color: var(--text-2);
+  font-size: 14px;
+}
+
+.promo-cta {
+  width: 100%;
+}
+
+.promo-later {
+  width: 100%;
+  margin-top: 6px;
+}
+
 /* ---- Auth screens ---- */
 
 .auth {
   min-height: 100dvh;
   display: flex;
+  position: relative;
+}
+
+.auth-back {
+  position: absolute;
+  top: calc(10px + env(safe-area-inset-top));
+  left: calc(12px + env(safe-area-inset-left));
+  z-index: 5;
+  color: var(--accent);
 }
 
 .auth-brand {
@@ -699,6 +766,13 @@ textarea {
   font-size: 15px;
   color: var(--accent);
   letter-spacing: 0.08em;
+}
+
+.topbar-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* ---- Image messages ---- */
@@ -1329,7 +1403,7 @@ textarea {
 
 .support-launcher {
   position: fixed;
-  top: calc(4px + env(safe-area-inset-top));
+  bottom: calc(16px + env(safe-area-inset-bottom));
   right: calc(16px + env(safe-area-inset-right));
   z-index: 61;
   display: flex;
@@ -1360,10 +1434,10 @@ textarea {
 
 .support-widget {
   position: fixed;
-  top: calc(56px + env(safe-area-inset-top));
+  bottom: calc(68px + env(safe-area-inset-bottom));
   right: calc(24px + env(safe-area-inset-right));
   width: min(400px, calc(100vw - 32px));
-  height: min(580px, calc(100dvh - 72px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+  height: min(580px, calc(100dvh - 84px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
   display: flex;
   border: 1px solid var(--accent-border);
   border-radius: 16px;
@@ -1564,12 +1638,14 @@ textarea {
     left: 8px;
     right: 8px;
     width: auto;
-    top: calc(56px + env(safe-area-inset-top));
-    height: calc(100dvh - 68px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    top: auto;
+    bottom: calc(62px + env(safe-area-inset-bottom));
+    height: calc(100dvh - 74px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   }
 
   .support-launcher {
     right: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
   }
 
   .support-widget .composer {

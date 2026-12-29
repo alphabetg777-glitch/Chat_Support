@@ -6,6 +6,7 @@ import { api } from "./api";
 
 export default function App() {
   const [user, setUser] = useState(() => JSON.parse(sessionStorage.getItem("user") || "null"));
+  const [authView, setAuthView] = useState(null); // null | "login" | "register"
   const [company, setCompany] = useState("Alphabet-777");
 
   useEffect(() => {
@@ -21,13 +22,14 @@ export default function App() {
     if (next) sessionStorage.setItem("user", JSON.stringify(next));
     else sessionStorage.removeItem("user");
     setUser(next);
+    setAuthView(null);
   }
 
   return (
     <ToastProvider>
-      {!user
-        ? <Login onLogin={save} company={company} />
-        : <Dashboard user={user} company={company} onLogout={() => save(null)} />}
+      {!user && authView
+        ? <Login onLogin={save} company={company} initialMode={authView} onClose={() => setAuthView(null)} />
+        : <Dashboard user={user} company={company} onLogout={() => save(null)} onShowAuth={setAuthView} />}
     </ToastProvider>
   );
 }

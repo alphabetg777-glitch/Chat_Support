@@ -298,8 +298,8 @@ def messages(request, pk):
     if not text and not image:
         return Response({ "error" : "Send a message or attach an image." }, status=400)
     if image:
-        if image.size > 5 * 1024 * 1024:
-            return Response({ "error" : "Images can be up to 5 MB." }, status=400)
+        if image.size > 20 * 1024 * 1024:
+            return Response({ "error" : "Images can be up to 20 MB." }, status=400)
         if image.content_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
             return Response({ "error" : "Only JPEG, PNG, GIF and WebP images are allowed." }, status=400)
     message = Message.objects.create(conversation=chat, sender=request.user, text=text,

@@ -2,7 +2,7 @@ import io
 import tempfile
 import uuid
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -253,8 +253,8 @@ class ChatSpeedTests(TestCase):
         self.assertTrue(data[0]["last_from_admin"])
         self.assertIsNotNone(data[0]["last_id"])
 
-    def test_opening_a_chat_is_two_queries(self):
-        with self.assertNumQueries(2):
+    def test_opening_a_chat_is_three_queries(self):
+        with self.assertNumQueries(3): # chat, messages, reactions
             data = self.client.get(self.url).data
         self.assertEqual([m["text"] for m in data], [f"m{n}" for n in range(30)])
 
@@ -545,7 +545,7 @@ class ReplyTests(TestCase):
     def test_replies_do_not_add_queries(self):
         for _ in range(5):
             self.reply(self.staff, self.original.pk)
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(3):
             self.client.get(self.url)
 
     def test_cannot_quote_other_chats_or_nonsense(self):
@@ -678,3 +678,109 @@ class LiveEventTests(TransactionTestCase):
                 received += 1
             self.assertEqual(received, 20)
         self.live(scenario)
+
+
+class MessageActionTests(TestCase):
+    def setUp(self):
+        from .models import Conversation, Message
+        self.addCleanup(patch.stopall)
+        patch("chat.views.run_in_background").start()
+        self.pin_broadcast = patch("chat.message_actions.broadcast_data").start()
+        self.layer_send = AsyncMock()
+        patch("chat.message_actions.get_channel_layer").start().return_value.group_send = self.layer_send
+        self.customer, self.other = User.objects.create_user("customer"), User.objects.create_user("other")
+        self.staff, self.staff2 = (User.objects.create_user(n, is_staff=True) for n in ("staff", "staff2"))
+        self.chat = Conversation.objects.create(customer=self.customer)
+        Conversation.objects.create(customer=self.other)
+        self.messages = [Message.objects.create(conversation=self.chat, sender=self.customer, text=f"m{i}") for i in range(10)]
+        self.message = self.messages[0]
+        self.client = APIClient()
+
+    def call(self, user, method, path, **data):
+        self.client.force_authenticate(user)
+        return getattr(self.client, method)(f"/api/{path}", data or None, format=None if method == "get" else "json")
+
+    def act(self, user, method, action, message=None, **data):
+        return self.call(user, method, f"messages/{(message or self.message).pk}/{action}/", **data)
+
+    def test_one_reaction_each_which_can_change_or_go(self):
+        self.act(self.customer, "put", "reaction", emoji="👍")
+        self.act(self.staff, "put", "reaction", emoji="👍")
+        shown = self.act(self.staff, "put", "reaction", emoji="❤️").data["reactions"]
+        self.assertEqual([(r["emoji"], r["count"]) for r in shown], [("👍", 1), ("❤️", 1)])
+        shown = self.act(self.customer, "delete", "reaction").data["reactions"]
+        self.assertEqual([r["emoji"] for r in shown], ["❤️"])
+        self.assertEqual(self.act(self.customer, "put", "reaction", emoji="💣").status_code, 400)
+        self.assertEqual(self.act(self.customer, "put", "reaction", emoji=["👍"]).status_code, 400)
+
+    def test_customers_are_not_sent_agent_ids(self):
+        self.act(self.customer, "put", "reaction", emoji="👍")
+        self.layer_send.reset_mock()
+        self.act(self.staff, "put", "reaction", emoji="👍")
+        sent = {c.args[0]: c.args[1]["data"]["reaction"]["reactions"] for c in self.layer_send.call_args_list}
+        self.assertEqual(sent["admins"], [{"emoji": "👍", "count": 2, "user_ids": [self.customer.pk, self.staff.pk]}])
+        hidden = [{"emoji": "👍", "count": 2, "user_ids": [self.customer.pk]}]
+        self.assertEqual(sent[f"user_{self.customer.pk}"], hidden)
+        self.assertEqual(self.call(self.customer, "get", f"conversations/{self.chat.pk}/messages/").data[0]["reactions"], hidden)
+
+    def test_others_and_removed_messages_are_off_limits(self):
+        self.message.hidden_for.add(self.staff)
+        for user in (self.other, self.staff):
+            for method in ("put", "delete"):
+                for action in ("reaction", "pin", "saved"):
+                    self.assertEqual(self.act(user, method, action, emoji="👍").status_code, 404)
+        self.assertEqual(self.call(self.other, "get", f"conversations/{self.chat.pk}/pinned/").status_code, 404)
+
+    def test_both_sides_pin_up_to_three(self):
+        for i, user in enumerate((self.customer, self.staff, self.customer)):
+            self.assertEqual(self.act(user, "put", "pin", self.messages[i]).status_code, 200)
+        self.assertEqual(self.act(self.staff, "put", "pin", self.messages[3]).status_code, 400)
+        self.assertEqual(self.act(self.staff, "put", "pin", self.messages[2]).status_code, 200) # already pinned
+        self.assertEqual(self.pin_broadcast.call_count, 3)
+        self.assertEqual(self.act(self.staff, "delete", "pin", self.messages[0]).status_code, 200)
+        self.assertEqual(self.act(self.staff, "put", "pin", self.messages[3]).status_code, 200)
+        path = f"conversations/{self.chat.pk}/pinned/"
+        self.assertEqual([m["text"] for m in self.call(self.customer, "get", path).data], ["m3", "m2", "m1"])
+        self.messages[2].hidden_for.add(self.staff)
+        self.assertEqual([m["text"] for m in self.call(self.staff, "get", path).data], ["m3", "m1"])
+
+    def test_saved_messages_are_private_and_skip_removed_ones(self):
+        self.act(self.staff, "put", "saved", self.messages[1])
+        self.act(self.staff, "put", "saved", self.messages[2])
+        self.act(self.staff, "put", "saved", self.messages[2])
+        found = self.call(self.staff, "get", "saved/").data
+        self.assertEqual([(s["customer"], s["message"]["text"]) for s in found], [("customer", "m2"), ("customer", "m1")])
+        self.assertEqual([s["message"]["text"] for s in self.call(self.staff, "get", f"saved/?before={found[0]['saved_id']}").data], ["m1"])
+        for user in (self.staff2, self.customer):
+            self.assertEqual(self.call(user, "get", "saved/").data, [])
+        flags = [m["saved"] for m in self.call(self.staff, "get", f"conversations/{self.chat.pk}/messages/").data]
+        self.assertEqual(flags[:4], [False, True, True, False])
+        self.messages[2].hidden_for.add(self.staff)
+        self.assertEqual(len(self.call(self.staff, "get", "saved/").data), 1)
+        self.messages[1].delete()
+        self.assertEqual(self.call(self.staff, "get", "saved/").data, [])
+        self.assertEqual(self.call(self.staff, "get", "saved/?before=x").status_code, 400)
+
+    def test_lists_use_a_fixed_number_of_queries(self):
+        for m in self.messages:
+            self.act(self.staff, "put", "saved", m)
+            self.act(self.staff, "put", "reaction", m, emoji="🔥")
+        with self.assertNumQueries(3): # saves, messages, reactions
+            self.call(self.staff, "get", "saved/")
+        with self.assertNumQueries(3):
+            self.call(self.staff, "get", f"conversations/{self.chat.pk}/messages/")
+
+    def test_history_around_and_after_a_message(self):
+        def texts(query, user=self.staff):
+            response = self.call(user, "get", f"conversations/{self.chat.pk}/messages/?{query}")
+            return [m["text"] for m in response.data] if response.status_code == 200 else response.status_code
+        ids = [m.pk for m in self.messages]
+        self.assertEqual(texts(f"around={ids[5]}&limit=4"), ["m3", "m4", "m5", "m6", "m7"])
+        self.assertEqual(texts(f"around={ids[0]}&limit=4"), ["m0", "m1", "m2"])
+        self.assertEqual(texts(f"after={ids[5]}&limit=2"), ["m6", "m7"])
+        self.assertEqual(texts(f"after={ids[9]}&limit=2"), [])
+        self.messages[5].hidden_for.add(self.staff)
+        self.assertEqual(texts(f"around={ids[5]}&limit=4"), 404)
+        self.assertEqual(texts(f"around={ids[4]}&limit=4"), ["m2", "m3", "m4", "m6", "m7"])
+        self.assertEqual(texts(f"around={2 ** 70}"), 400)
+        self.assertEqual(texts(f"around={ids[1]}", self.other), 404)

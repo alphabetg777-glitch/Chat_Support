@@ -19,7 +19,7 @@ from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path
 
-from chat import views
+from chat import message_actions, views
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -32,6 +32,11 @@ urlpatterns = [
     path("api/conversations/<int:pk>/", views.conversation_detail),
     path("api/conversations/<int:pk>/messages/", views.messages),
     path("api/messages/<int:pk>/", views.edit_message),
+    path("api/messages/<int:pk>/reaction/", message_actions.reaction),
+    path("api/messages/<int:pk>/pin/", message_actions.pin),
+    path("api/messages/<int:pk>/saved/", message_actions.save),
+    path("api/conversations/<int:pk>/pinned/", message_actions.pinned),
+    path("api/saved/", message_actions.saved),
     path("api/config/", views.site_config),
     path("api/push/", views.push_key),
     path("api/push/subscribe/", views.push_subscribe),

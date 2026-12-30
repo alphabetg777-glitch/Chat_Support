@@ -3,8 +3,9 @@ import { copyText } from "../chat/copyText";
 import { quoteFrom } from "../chat/messageList";
 import Avatar from "./Avatar";
 import Composer from "./Composer";
+import MessageFooter from "./MessageFooter";
 import MessageQuote from "./MessageQuote";
-import MessageStatus from "./MessageStatus";
+import PinnedBanner from "./PinnedBanner";
 import { useToast } from "./Toast";
 
 function dayLabel(iso) {
@@ -26,7 +27,9 @@ const NEAR = 80; // px from an edge that counts as being there
 
 // Follow new messages while the reader is at the bottom; otherwise keep what
 // they are reading in place, including when older messages load above it.
-function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
+// `live` is false while showing a stretch of history that ends before the
+// newest message; there, reaching the bottom loads more.
+function useChatScroll(conversationId, messages, live, onLoadOlder, onLoadNewer) {
   const boxRef = useRef(null);
   const seen = useRef({});
   const follow = useRef(true);
@@ -51,7 +54,7 @@ function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
     };
     seen.current = now;
     const switched = prev.conversationId !== conversationId;
-    const sentByMe = last && now.last !== prev.last && isOwn(last);
+    const sentByMe = last?.pending && now.last !== prev.last;
     if (switched || sentByMe) follow.current = true;
     if (follow.current) box.scrollTop = box.scrollHeight;
     else if (now.first !== prev.first && now.last === prev.last) box.scrollTop += now.height - prev.height;
@@ -70,9 +73,11 @@ function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
   function onScroll() {
     const box = boxRef.current;
     if (!box.clientHeight) return; // hidden
-    follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < NEAR;
+    const nearEnd = box.scrollHeight - box.scrollTop - box.clientHeight < NEAR;
+    follow.current = nearEnd && live;
     setAtBottom(follow.current);
-    if (box.scrollTop < NEAR && !follow.current) onLoadOlder();
+    if (nearEnd && !live) onLoadNewer();
+    else if (box.scrollTop < NEAR && !follow.current) onLoadOlder();
   }
 
   function onImageLoad() {
@@ -95,15 +100,11 @@ function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
 // Stays the same when a message being sent becomes a saved one.
 const keyOf = (m) => m.client_id || m.id;
 
-function pendingLabel(m) {
-  if (m.pending === "failed") return m.offline ? "Waiting for connection" : "Not sent";
-  return m.progress === null || m.progress === 100 ? "Sending…" : `Sending ${m.progress}%`;
-}
-
 export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
   typing, onTyping, onStopTyping, onAtBottom,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
@@ -112,9 +113,16 @@ export default function ChatPanel({
   const [replyIds, setReplyIds] = useState({}); // conversation id -> message being replied to
   const toast = useToast();
   const { boxRef, atBottom, toBottom, jumpTo, onScroll, onImageLoad } =
-    useChatScroll(conversation.id, messages, (m) => m.from_admin === user.is_admin, onLoadOlder);
+    useChatScroll(conversation.id, messages, !hasNewer, onLoadOlder, onLoadNewer);
 
   useEffect(() => onAtBottom(atBottom), [atBottom, onAtBottom]);
+
+  // After useChatScroll's own effect, so this has the last word on position.
+  useLayoutEffect(() => {
+    if (focus?.conversation !== conversation.id) return;
+    jumpTo(focus.id);
+    onFocused();
+  });
 
   const byId = new Map(messages.map((m) => [m.id, m]));
   const replyMessage = byId.get(replyIds[conversation.id]);
@@ -132,7 +140,7 @@ export default function ChatPanel({
   }
 
   function goTo(id) {
-    if (!jumpTo(id)) toast("That message is further up. Load older messages to see it.");
+    if (!jumpTo(id)) onGoTo(conversation.id, id);
   }
 
   async function copy(text) {
@@ -150,6 +158,12 @@ export default function ChatPanel({
     if (text) onEdit(editingId, text);
     setEditingId(null);
   }
+
+  const handlers = {
+    retry: onRetry, discard: onDiscard, reply: setReply, react: onReact, pin: onPin, save: onSave, copy,
+    edit: user.is_admin ? startEdit : undefined,
+    remove: user.is_admin ? onDelete : undefined,
+  };
 
   // group consecutive same-sender messages; insert day separators
   const blocks = [];
@@ -190,6 +204,8 @@ export default function ChatPanel({
           </button>
         )}
       </div>
+
+      <PinnedBanner pins={pins} onOpen={goTo} onUnpin={(id) => onPin(id, false)} />
 
       <div className="messages" ref={boxRef} onScroll={onScroll}>
         {hasMore && <button className="btn btn-ghost btn-sm load-older" onClick={onLoadOlder}>Load older messages</button>}
@@ -253,25 +269,7 @@ export default function ChatPanel({
                           />
                         )}
                         {m.text}
-                        <span className="meta">
-                          {m.pending ? pendingLabel(m) : timeLabel(m.created)}
-                          {m.pending === "failed" && (
-                            <>
-                              <button className="msg-retry" onClick={() => onRetry(m.client_id)}>Retry</button>
-                              <button className="msg-retry" onClick={() => onDiscard(m.client_id)}>Discard</button>
-                            </>
-                          )}
-                          {m.edited && <span>· edited</span>}
-                          {!m.pending && b.from_admin === user.is_admin && <MessageStatus message={m} />}
-                          {!m.pending && <button className="msg-action" onClick={() => setReply(m.id)}>reply</button>}
-                          {m.text && <button className="msg-action" onClick={() => copy(m.text)}>copy</button>}
-                          {!m.pending && user.is_admin && m.text && (
-                            <button className="msg-edit" onClick={() => startEdit(m)}>edit</button>
-                          )}
-                          {!m.pending && user.is_admin && onDelete && (
-                            <button className="msg-delete" onClick={() => onDelete(m.id)}>delete</button>
-                          )}
-                        </span>
+                        <MessageFooter message={m} own={b.from_admin === user.is_admin} user={user} time={timeLabel(m.created)} on={handlers} />
                       </>
                     )}
                   </p>
@@ -285,7 +283,7 @@ export default function ChatPanel({
             {talkingTo} is typing<span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
           </div>
         )}
-        {!atBottom && <button className="btn btn-outline btn-sm to-latest" onClick={toBottom}>↓ Latest messages</button>}
+        {(!atBottom || hasNewer) && <button className="btn btn-outline btn-sm to-latest" onClick={() => { if (hasNewer) onGoLive(); toBottom(); }}>↓ Latest messages</button>}
       </div>
 
       <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend}

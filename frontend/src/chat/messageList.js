@@ -1,9 +1,12 @@
 // Pure helpers for one conversation's messages, always sorted by id.
 
 export const PAGE_SIZE = 50;
-export const EMPTY_THREAD = { items: [], hasMore: false, loaded: false, failed: false };
+// hasMore / hasNewer: the server holds older / newer messages than these. With
+// hasNewer we are looking at a stretch of history, so live messages are not
+// added (that would leave a gap); newestKnown remembers that they exist.
+export const EMPTY_THREAD = { items: [], hasMore: false, hasNewer: false, newestKnown: 0, loaded: false, failed: false };
 
-const lastId = (items) => (items.length ? items[items.length - 1].id : 0);
+export const lastId = (items) => (items.length ? items[items.length - 1].id : 0);
 
 // A newer copy of a message we hold. Broadcast copies leave out receipts and
 // quoted text, and a slow response can be older than a receipt: keep what we know.
@@ -37,6 +40,8 @@ export function mergeLatest(thread, page, knownMax) {
   return {
     items: [...older, ...page.map((m) => combine(known.get(m.id), m)), ...live],
     hasMore: older.length ? thread.hasMore : full,
+    hasNewer: false,
+    newestKnown: 0,
     loaded: true,
     failed: false,
   };
@@ -47,12 +52,38 @@ export function prependOlder(thread, page, before) {
   return { ...thread, items: [...page, ...thread.items], hasMore: page.length === PAGE_SIZE };
 }
 
+// A stretch of history around one message (see ?around= on the server).
+export function windowAround(thread, page, id) {
+  const half = PAGE_SIZE / 2;
+  const older = page.findIndex((m) => m.id === id);
+  const newestKnown = Math.max(thread.newestKnown, lastId(thread.items));
+  return {
+    items: page,
+    hasMore: older === half,
+    hasNewer: page.length - older - 1 === half || newestKnown > lastId(page),
+    newestKnown,
+    loaded: true,
+    failed: false,
+  };
+}
+
+export function appendNewer(thread, page, after) {
+  if (!thread.hasNewer || lastId(thread.items) !== after) return thread; // moved elsewhere meanwhile
+  const items = [...thread.items, ...page];
+  return { ...thread, items, hasNewer: page.length === PAGE_SIZE || thread.newestKnown > lastId(items) };
+}
+
+export function patchMessage(items, id, patch) {
+  return items.map((m) => (m.id === id ? { ...m, ...patch } : m));
+}
+
 export function upsert(thread, message) {
   const { items } = thread;
   const i = items.findIndex((m) => m.id === message.id);
   if (i !== -1) return { ...thread, items: items.map((m, n) => (n === i ? combine(m, message) : m)) };
   // An edit to something we don't show: not loaded yet, or hidden for us.
   if (message.edited) return thread;
+  if (thread.hasNewer && message.id > lastId(items)) return { ...thread, newestKnown: Math.max(thread.newestKnown, message.id) };
   if (message.id > lastId(items)) return { ...thread, items: [...items, message] };
   if (message.id < items[0].id) return thread;
   return { ...thread, items: [...items, message].sort((a, b) => a.id - b.id) };

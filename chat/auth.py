@@ -113,6 +113,14 @@ class MessageThrottle(SimpleRateThrottle):
         return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
 
 
+class ActionThrottle(SimpleRateThrottle):
+    """Per person, for reacting, pinning and saving."""
+    scope = "action"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
+
+
 class ImageThrottle(MessageThrottle):
     scope = "image"
 

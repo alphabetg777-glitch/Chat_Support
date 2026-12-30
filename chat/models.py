@@ -28,12 +28,34 @@ class Message(models.Model):
     seen_at = models.DateTimeField(null=True, blank=True, editable=False)
     reply_to = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="replies")
     is_reply = models.BooleanField(default=False) # still true after the original is deleted
+    pinned_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ["id"]
         indexes = [models.Index(fields=["conversation", "-id"], name="message_conv_latest")]
         constraints = [models.UniqueConstraint(fields=["sender", "client_id"],
                                                name="unique_message_client_id")]
+
+
+class Reaction(models.Model):
+    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="reactions")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    emoji = models.CharField(max_length=8)
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [models.UniqueConstraint(fields=["message", "user"], name="one_reaction_per_user")]
+
+
+class SavedMessage(models.Model):
+    """A private bookmark. Goes away with the message, like everything after 30 days."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="saved_messages")
+    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="saves")
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user", "message"], name="saved_once_per_user")]
 
 
 class CompanyConfig(models.Model):

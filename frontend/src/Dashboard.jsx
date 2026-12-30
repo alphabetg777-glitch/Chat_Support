@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { api } from "./api";
 import { ChatStore } from "./chat/ChatStore";
 import { EMPTY_THREAD, visibleMessages } from "./chat/messageList";
+
+const NO_PINS = [];
 import { useToast } from "./components/Toast";
 import Avatar from "./components/Avatar";
 import ConversationList from "./components/ConversationList";
@@ -9,6 +11,7 @@ import ChatPanel from "./components/ChatPanel";
 import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
 import PromoPopup from "./components/PromoPopup";
+import SavedMessages from "./components/SavedMessages";
 import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./push";
 
 export default function Dashboard({ user, company, logo, onLogout, onShowAuth }) {
@@ -22,6 +25,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   const launcherRef = useRef(null);
   const widgetRef = useRef(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [savedOpen, setSavedOpen] = useState(false);
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
@@ -39,7 +43,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
       onShowAuth("login");
     },
   }));
-  const { chats, threads, outbox, unread, online, supportOnline, typing, status, activeId, loadError } =
+  const { chats, threads, outbox, unread, online, supportOnline, typing, pins, focus, status, activeId, loadError } =
     useSyncExternalStore(store.subscribe, store.getState);
   const thread = threads[activeId] || EMPTY_THREAD;
   const messages = useMemo(() => visibleMessages(thread, outbox, activeId), [thread, outbox, activeId]);
@@ -155,6 +159,24 @@ const GAMES = [
     }
   }
 
+  // Runs an action and shows its error. Resolves to whether it worked.
+  async function attempt(action) {
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      toast(e.message, "error");
+      return false;
+    }
+  }
+
+  function openSaved(message) {
+    setSavedOpen(false);
+    if (user.is_admin) setTab("chat");
+    else setChatOpen(true);
+    store.goToMessage(message.conversation, message.id);
+  }
+
   async function toggleOpen() {
     if (!active) return;
     try {
@@ -202,6 +224,16 @@ const GAMES = [
     onTyping: store.setTyping,
     onStopTyping: store.stopTyping,
     onAtBottom: store.setAtBottom,
+    hasNewer: thread.hasNewer,
+    pins: pins[activeId] || NO_PINS,
+    focus,
+    onFocused: store.clearFocus,
+    onGoTo: store.goToMessage,
+    onGoLive: store.goLive,
+    onLoadNewer: store.loadNewer,
+    onReact: (id, emoji) => attempt(() => store.react(id, emoji)),
+    onPin: (id, on) => attempt(() => store.pin(id, on)),
+    onSave: (id, on) => attempt(() => store.save(id, on)),
   };
 
   const trendingGames = GAMES.filter((g) => g.trending);
@@ -259,6 +291,7 @@ const GAMES = [
               {pushState === "denied" ? "🔕" : "🔔"}
             </button>
           )}
+          <button className="btn btn-outline btn-sm" onClick={() => setSavedOpen(true)} aria-label="Saved messages" title="Saved messages">🔖</button>
           <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
         </div>
       </header>
@@ -336,6 +369,11 @@ const GAMES = [
           onClaim={() => { dismissPromo(); onShowAuth("register"); }}
           onClose={dismissPromo}
         />
+      )}
+
+      {savedOpen && (
+        <SavedMessages user={user} load={store.loadSaved} onOpen={openSaved} onClose={() => setSavedOpen(false)}
+          onUnsave={(id) => attempt(() => store.save(id, false))} />
       )}
 
       {deleteMessageId && (

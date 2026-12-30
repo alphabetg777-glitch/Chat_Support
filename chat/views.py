@@ -37,7 +37,7 @@ from pywebpush import WebPushException, webpush
 
 from .auth import (AuthThrottle, DailyImageThrottle, ImageThrottle, MessageThrottle,
                    record_failure, start_session, too_many_failures)
-from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription
+from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
 
 logger = logging.getLogger(__name__)
 
@@ -146,13 +146,41 @@ def message_data(m, viewer=None):
              "edited" : m.edited, "from_admin" : m.sender.is_staff,
              "created" : m.created.isoformat(),
              "client_id" : str(m.client_id) if m.client_id else None,
-             "reply" : None }
+             "pinned" : bool(m.pinned_at), "reply" : None }
     if m.is_reply:
         data["reply"] = quote_data(m, viewer) if viewer else { "id" : m.reply_to_id }
     if viewer and viewer.is_staff and m.sender.is_staff:
         data["delivered_at"] = m.delivered_at.isoformat() if m.delivered_at else None
         data["seen_at"] = m.seen_at.isoformat() if m.seen_at else None
+    if hasattr(m, "saved_by_viewer"): # loaded with for_viewer()
+        data["reactions"] = reactions_data(m, viewer.is_staff)
+        data["saved"] = m.saved_by_viewer
     return data
+
+def reactions_data(m, for_staff):
+    """[{emoji, count, user_ids}]. Customers get counts, but not the ids of
+    support agents."""
+    found = {}
+    for r in m.reactions.all():
+        entry = found.setdefault(r.emoji, { "emoji" : r.emoji, "count" : 0, "user_ids" : [] })
+        entry["count"] += 1
+        if for_staff or r.user_id == m.conversation.customer_id:
+            entry["user_ids"].append(r.user_id)
+    return list(found.values())
+
+def visible_messages(user):
+    """Every message this person may see: customers their own conversation,
+    support all of them except those they removed from their view."""
+    messages = Message.objects.exclude(hidden_for=user)
+    return messages if user.is_staff else messages.filter(conversation__customer=user)
+
+def for_viewer(messages, user):
+    """Load all that message_data() shows this person, in a fixed number of queries."""
+    hidden = Message.hidden_for.through.objects.filter(user=user, message=OuterRef("reply_to"))
+    return (messages.select_related("sender", "reply_to__sender", "conversation")
+            .prefetch_related("reactions")
+            .annotate(quote_hidden=Exists(hidden),
+                      saved_by_viewer=Exists(SavedMessage.objects.filter(user=user, message=OuterRef("pk")))))
 
 def quote_data(m, viewer):
     """The quoted message; id is None if it was deleted or the viewer removed it."""
@@ -417,6 +445,36 @@ def image_extension(upload):
     return extension
 
 
+def message_history(request, chat):
+    """?limit=50 returns the newest 50. Add before=<id> or after=<id> for the page
+    next to a message, or around=<id> for half a page up to and including it and
+    half a page after it. Without a limit the full history is returned."""
+    try:
+        params = { name : int(request.query_params[name]) for name in ("limit", "before", "after", "around")
+                   if name in request.query_params }
+    except ValueError:
+        params = None
+    if params is None or any(not 0 <= value < 2 ** 63 for value in params.values()):
+        return Response({ "error" : "limit, before, after and around must be numbers." }, status=400)
+    visible = for_viewer(visible_messages(request.user).filter(conversation=chat), request.user)
+    limit = min(max(params.get("limit", MAX_PAGE_SIZE), 1), MAX_PAGE_SIZE)
+    if "around" in params:
+        target, half = params["around"], max(limit // 2, 1)
+        found = list(reversed(visible.filter(id__lte=target).order_by("-id")[:half + 1]))
+        if not found or found[-1].id != target:
+            return Response({ "error" : "That message is no longer available." }, status=404)
+        found += visible.filter(id__gt=target).order_by("id")[:half]
+    elif "after" in params:
+        found = visible.filter(id__gt=params["after"]).order_by("id")[:limit]
+    elif "limit" in params:
+        if "before" in params:
+            visible = visible.filter(id__lt=params["before"])
+        found = reversed(visible.order_by("-id")[:limit])
+    else:
+        found = visible.filter(id__lt=params["before"]) if "before" in params else visible
+    return Response([message_data(m, request.user) for m in found])
+
+
 def already_sent(sender, client_id, chat):
     """Response for a retried send whose first attempt was saved, else None."""
     message = Message.objects.select_related("sender", "reply_to__sender").filter(
@@ -438,22 +496,7 @@ def messages(request, pk):
     chat = get_object_or_404(chats, pk=pk)
 
     if request.method == "GET":
-        hidden = Message.hidden_for.through.objects.filter(user=request.user, message=OuterRef("reply_to"))
-        visible = (chat.messages.select_related("sender", "reply_to__sender")
-                   .exclude(hidden_for=request.user).annotate(quote_hidden=Exists(hidden)))
-        # ?limit=50 returns the newest 50; add &before=<id> for the page above.
-        # Without a limit the full history is returned.
-        try:
-            limit = int(request.query_params["limit"]) if "limit" in request.query_params else None
-            before = int(request.query_params["before"]) if "before" in request.query_params else None
-        except ValueError:
-            return Response({ "error" : "limit and before must be numbers." }, status=400)
-        if before is not None:
-            visible = visible.filter(id__lt=before)
-        if limit is not None:
-            limit = min(max(limit, 1), MAX_PAGE_SIZE)
-            visible = reversed(visible.order_by("-id")[:limit])
-        return Response([message_data(m, request.user) for m in visible])
+        return message_history(request, chat)
 
     text = str(request.data.get("text", "")).strip()
     image = request.FILES.get("image")

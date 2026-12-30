@@ -1,7 +1,10 @@
 import { api, upload } from "../api";
 import { createChatSocket } from "./chatSocket";
 import { compressImage } from "./compressImage";
-import { EMPTY_THREAD, PAGE_SIZE, applyReceipt, isBareReply, mergeLatest, prependOlder, quoteFrom, remove, upsert } from "./messageList";
+import {
+  EMPTY_THREAD, PAGE_SIZE, appendNewer, applyReceipt, isBareReply, lastId, mergeLatest, patchMessage, prependOlder,
+  quoteFrom, remove, upsert, windowAround,
+} from "./messageList";
 
 const SEND_TIMEOUT = 20_000;
 const UPLOAD_TIMEOUT = 5 * 60_000;
@@ -28,11 +31,13 @@ const isOffline = (e) => !e.status || (e.status >= 502 && e.status <= 504);
 export class ChatStore {
   state = {
     chats: [],
-    threads: {},   // conversation id -> { items, hasMore, loaded, failed }
+    threads: {},   // conversation id -> see messageList.js
     outbox: [],    // messages not confirmed by the server, oldest first
     unread: {},
     online: new Set(),
     supportOnline: false,
+    pins: {},      // conversation id -> pinned messages, newest pin first
+    focus: null,   // { conversation, id }: a message to scroll to
     typing: {},    // conversation id -> true while the other side types
     status: "connecting",
     activeId: null,
@@ -42,6 +47,9 @@ export class ChatStore {
   #listeners = new Set();
   #busy = new Set();         // conversations with a send in progress
   #loadingOlder = new Set();
+  #loadingNewer = new Set();
+  #pinRequests = new Map();  // conversation id -> latest request, so an old answer is ignored
+  #latestFromSupport = new Map(); // conversation id -> newest message id, shown or not
   #deleted = new Set();      // so a slow fetch can't bring a deleted message back
   #events = 0;               // counts live conversation updates...
   #chatEvent = new Map();    // ...and remembers the last one per conversation
@@ -137,10 +145,12 @@ export class ChatStore {
 
   async #loadThread(id) {
     if (!this.state.threads[id]) this.#setThread(id, EMPTY_THREAD); // collects live messages meanwhile
-    const items = this.state.threads[id].items;
-    const knownMax = items.length ? items[items.length - 1].id : 0;
+    this.#loadPins(id);
+    if (this.state.threads[id].hasNewer) return; // reading history: don't pull them away
+    const knownMax = lastId(this.state.threads[id].items);
     try {
       const page = await this.#get(`conversations/${id}/messages/?limit=${PAGE_SIZE}`);
+      if (this.state.threads[id].hasNewer) return;
       const merged = mergeLatest(this.state.threads[id], page, knownMax);
       merged.items = merged.items.filter((m) => !this.#deleted.has(m.id));
       this.#setThread(id, merged);
@@ -174,6 +184,60 @@ export class ChatStore {
     }
   };
 
+  loadNewer = async () => {
+    const id = this.state.activeId;
+    const thread = this.state.threads[id];
+    if (!thread?.hasNewer || this.#loadingNewer.has(id)) return;
+    this.#loadingNewer.add(id);
+    const after = lastId(thread.items);
+    try {
+      const page = await this.#get(`conversations/${id}/messages/?limit=${PAGE_SIZE}&after=${after}`);
+      this.#setThread(id, appendNewer(this.state.threads[id], page, after));
+    } catch (e) {
+      this.onError(e.message);
+    } finally {
+      this.#loadingNewer.delete(id);
+    }
+  };
+
+  // Leave history and go back to the newest messages.
+  goLive = () => {
+    const id = this.state.activeId;
+    this.#setThread(id, EMPTY_THREAD);
+    this.#loadThread(id);
+  };
+
+  // Open a conversation at one message, loading that part of it if needed.
+  goToMessage = async (conversation, id) => {
+    if (this.state.threads[conversation]?.items.some((m) => m.id === id)) {
+      if (this.state.activeId !== conversation) this.#set({ activeId: conversation });
+      this.#set({ focus: { conversation, id } });
+      return;
+    }
+    if (!this.state.threads[conversation]) this.#setThread(conversation, EMPTY_THREAD);
+    this.#set({ activeId: conversation });
+    this.#loadPins(conversation);
+    try {
+      const page = await this.#get(`conversations/${conversation}/messages/?limit=${PAGE_SIZE}&around=${id}`);
+      this.#setThread(conversation, windowAround(this.state.threads[conversation], page, id));
+      this.#set({ focus: { conversation, id } });
+    } catch (e) {
+      this.onError(e.message);
+      if (!this.state.threads[conversation].loaded) this.#loadThread(conversation);
+    }
+  };
+
+  clearFocus = () => this.#set({ focus: null });
+
+  async #loadPins(id) {
+    const request = (this.#pinRequests.get(id) || 0) + 1;
+    this.#pinRequests.set(id, request);
+    try {
+      const pins = await this.#get(`conversations/${id}/pinned/`);
+      if (this.#pinRequests.get(id) === request) this.#set({ pins: { ...this.state.pins, [id]: pins } });
+    } catch { /* the banner is a shortcut; it is refreshed with the next load */ }
+  }
+
   #get(path) {
     return api(path, { token: this.user.token, timeout: LOAD_TIMEOUT });
   }
@@ -187,7 +251,8 @@ export class ChatStore {
 
   select = (id) => {
     if (id === this.state.activeId) return;
-    this.#set({ activeId: id });
+    if (this.state.threads[id]?.hasNewer) this.#setThread(id, EMPTY_THREAD); // come back to the newest messages
+    this.#set({ activeId: id, focus: null });
     if (id) this.#loadThread(id); // a cached copy shows at once and is refreshed
   };
 
@@ -218,9 +283,10 @@ export class ChatStore {
 
   #sendReceipt() {
     const conversation = this.state.activeId;
-    const newest = this.state.threads[conversation]?.items.findLast((m) => m.from_admin)?.id;
+    const thread = this.state.threads[conversation];
+    const newest = Math.max(thread?.items.findLast((m) => m.from_admin)?.id || 0, this.#latestFromSupport.get(conversation) || 0);
     if (!newest) return;
-    const kind = this.#viewing === conversation && this.#atBottom ? "seen" : "delivered";
+    const kind = this.#viewing === conversation && this.#atBottom && !thread.hasNewer ? "seen" : "delivered";
     if (this.#receipts[kind] >= newest) return;
     if (!this.socket.send({ [kind]: { conversation, up_to: newest } })) return; // sent again once connected
     this.#receipts[kind] = newest;
@@ -278,6 +344,8 @@ export class ChatStore {
       if (thread) this.#setThread(data.receipt.conversation, applyReceipt(thread, data.receipt));
       return;
     }
+    if (data.reaction) return this.#patch(data.reaction.conversation, data.reaction.message, { reactions: data.reaction.reactions });
+    if (data.pin) return this.#pinChanged(data.pin);
     if (data.favorite) return this.onFavorite(data.favorite);
     if (data.message_deleted) this.#dropMessage(data.message_deleted.conversation, data.message_deleted.id);
     if (!data.conversation) return;
@@ -311,6 +379,11 @@ export class ChatStore {
 
   // A message the server has stored, from the socket or from our own request.
   #saved(message) {
+    if (message.from_admin) {
+      const latest = this.#latestFromSupport.get(message.conversation) || 0;
+      this.#latestFromSupport.set(message.conversation, Math.max(latest, message.id));
+    }
+    if (message.edited) this.#patchPin(message.conversation, message.id, { text: message.text });
     const thread = this.state.threads[message.conversation];
     if (thread && !this.#deleted.has(message.id)) this.#setThread(message.conversation, upsert(thread, message));
     if (message.client_id) this.#confirm(new Set([message.client_id]));
@@ -324,8 +397,26 @@ export class ChatStore {
     if (thread?.loaded && isBareReply(reply) && !thread.items.some((m) => m.id === reply.id)) this.#loadThread(conversation);
   }
 
+  // Change a message where we show it; never adds one we don't have.
+  #patch(conversation, id, patch) {
+    const thread = this.state.threads[conversation];
+    if (thread) this.#setThread(conversation, { ...thread, items: patchMessage(thread.items, id, patch) });
+  }
+
+  #patchPin(conversation, id, patch) {
+    const pins = this.state.pins[conversation];
+    if (pins) this.#set({ pins: { ...this.state.pins, [conversation]: patchMessage(pins, id, patch) } });
+  }
+
+  #pinChanged({ conversation, message, pinned }) {
+    this.#patch(conversation, message, { pinned });
+    if (this.state.threads[conversation]) this.#loadPins(conversation);
+  }
+
   #dropMessage(conversation, id) {
     this.#deleted.add(id);
+    const pins = this.state.pins[conversation];
+    if (pins) this.#set({ pins: { ...this.state.pins, [conversation]: pins.filter((m) => m.id !== id) } });
     const thread = this.state.threads[conversation];
     if (thread) this.#setThread(conversation, remove(thread, id));
   }
@@ -335,6 +426,7 @@ export class ChatStore {
   // Shows the message at once; delivery happens in the background, in order.
   send = (text, file, replyTo) => {
     this.stopTyping();
+    if (this.state.threads[this.state.activeId]?.hasNewer) this.goLive();
     const clientId = newId();
     const conversation = this.state.activeId;
     this.#set({ outbox: [...this.state.outbox, {
@@ -410,6 +502,29 @@ export class ChatStore {
     if (!done.length) return;
     this.#set({ outbox: this.state.outbox.filter((m) => !clientIds.has(m.client_id)) });
     done.forEach((m) => m.image && URL.revokeObjectURL(m.image));
+  }
+
+  /* ---- reactions, pins, saved messages; errors are the caller's to show ---- */
+
+  // Pass the emoji to set, or null to take the reaction back.
+  async react(id, emoji) {
+    const result = await this.#change(`messages/${id}/reaction/`, !!emoji, emoji ? { emoji } : undefined);
+    this.#patch(result.conversation, result.message, { reactions: result.reactions });
+  }
+
+  async pin(id, on) {
+    this.#pinChanged(await this.#change(`messages/${id}/pin/`, on));
+  }
+
+  async save(id, on) {
+    const { conversation, message, saved } = await this.#change(`messages/${id}/saved/`, on);
+    this.#patch(conversation, message, { saved });
+  }
+
+  loadSaved = (before) => this.#get(`saved/${before ? `?before=${before}` : ""}`);
+
+  #change(path, on, body) {
+    return api(path, { token: this.user.token, method: on ? "PUT" : "DELETE", body, timeout: LOAD_TIMEOUT });
   }
 
   /* ---- staff actions; errors are the caller's to show ---- */

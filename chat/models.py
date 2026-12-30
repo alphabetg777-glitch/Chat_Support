@@ -1,5 +1,8 @@
+import uuid
+
 from django.db import models
 from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.utils import timezone
 
 from .files import ChatFileStorage
@@ -81,6 +84,47 @@ class UserPreference(models.Model):
     accent = models.CharField(max_length=10, default="gold",
                               choices=[(v, v) for v in ("gold", "emerald", "sky", "rose")])
     sound = models.CharField(max_length=10, default="off", choices=[(v, v) for v in ("off", "soft", "ding")])
+
+
+class CallSettings(models.Model):
+    """Singleton row: the on/off switch for audio calls, in the Django admin."""
+    enabled = models.BooleanField("audio calls on", default=False,
+        help_text="Lets support call customers. Turning this off also ends calls in progress.")
+    max_calls = models.PositiveSmallIntegerField("calls at the same time", default=2,
+        validators=[MinValueValidator(1), MaxValueValidator(5)],
+        help_text="Calls share the chat server, so keep this low.")
+
+    @classmethod
+    def current(cls):
+        return cls.objects.first() or cls()
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "Audio calls"
+
+    class Meta:
+        verbose_name_plural = "Audio call settings"
+
+
+class Call(models.Model):
+    """A record of each call. The live state is in calls.py."""
+    RINGING, ACTIVE, ENDED, MISSED = "ringing", "active", "ended", "missed"
+    REJECTED, CANCELLED, FAILED, DROPPED = "rejected", "cancelled", "failed", "dropped"
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="calls")
+    started_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
+    status = models.CharField(max_length=10, default=RINGING, choices=[(s, s.capitalize()) for s in (
+        RINGING, ACTIVE, ENDED, MISSED, REJECTED, CANCELLED, FAILED, DROPPED)])
+    created = models.DateTimeField(auto_now_add=True, db_index=True)
+    answered_at = models.DateTimeField(null=True)
+    connected_at = models.DateTimeField(null=True) # sound first got through
+    ended_at = models.DateTimeField(null=True)
+
+    class Meta:
+        ordering = ["-created"]
 
 
 class CompanyConfig(models.Model):

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api } from "./api";
 import { ChatStore } from "./chat/ChatStore";
 import { EMPTY_THREAD, visibleMessages } from "./chat/messageList";
+import { canCall } from "./chat/CallManager";
 import { allowSounds, playSound } from "./chat/sounds";
 import { usePreferences } from "./preferences";
 
@@ -9,6 +10,7 @@ const NO_PINS = [];
 import { useToast } from "./components/Toast";
 import Avatar from "./components/Avatar";
 import ConversationList from "./components/ConversationList";
+import CallPanel from "./components/CallPanel";
 import ChatPanel from "./components/ChatPanel";
 import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
@@ -40,7 +42,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   const [preferences, changePreference] = usePreferences(user, useCallback((message) => toast(message, "error"), [toast]));
   const soundRef = useRef(preferences.sound); // for the store, which outlives renders
   useEffect(() => { soundRef.current = preferences.sound; }, [preferences.sound]);
-  useEffect(() => (preferences.sound === "off" ? undefined : allowSounds()), [preferences.sound]);
+  useEffect(() => (user ? allowSounds() : undefined), [user]); // calls ring even if message sounds are off
   // This component is remounted for each user (see App), so one store is enough.
   const [store] = useState(() => new ChatStore({
     user,
@@ -56,6 +58,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   }));
   const { chats, threads, outbox, unread, online, lastSeen, supportOnline, storage, typing, pins, focus, status, activeId, loadError } =
     useSyncExternalStore(store.subscribe, store.getState);
+  const { enabled: callsEnabled, call } = useSyncExternalStore(store.calls.subscribe, store.calls.getState);
   const thread = threads[activeId] || EMPTY_THREAD;
   const messages = useMemo(() => visibleMessages(thread, outbox, activeId), [thread, outbox, activeId]);
 
@@ -77,6 +80,13 @@ const GAMES = [
   useEffect(() => {
     store.start();
     return () => store.stop();
+  }, [store]);
+
+  // Closing the page ends the call at once instead of after the server's wait.
+  useEffect(() => {
+    const leave = () => store.calls.stop();
+    window.addEventListener("pagehide", leave);
+    return () => window.removeEventListener("pagehide", leave);
   }, [store]);
 
   useEffect(() => store.setViewing(viewingId), [store, viewingId]);
@@ -358,6 +368,8 @@ const GAMES = [
               onToggleOpen={user?.is_admin ? toggleOpen : null}
               online={user?.is_admin ? online.has(active.customer_id) : supportOnline}
               lastSeen={lastSeen[active.customer_id]}
+              onCall={callsEnabled && canCall() ? store.calls.start : undefined}
+              inCall={!!call && call.phase !== "ended"}
             />
           ) : (
             <div className="empty">
@@ -403,6 +415,11 @@ const GAMES = [
       {savedOpen && (
         <SavedMessages user={user} load={store.loadSaved} onOpen={openMessage} onClose={() => setSavedOpen(false)}
           onUnsave={(id) => attempt(() => store.save(id, false))} />
+      )}
+
+      {call && (
+        <CallPanel call={call} name={user.is_admin ? chats.find((c) => c.id === call.conversation)?.customer || "Customer" : "Support team"}
+          onAnswer={store.calls.answer} onHangUp={store.calls.hangUp} onMute={store.calls.toggleMute} />
       )}
 
       {preferencesOpen && (

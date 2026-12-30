@@ -128,3 +128,15 @@ scp -r dist/* user@server:/var/www/chatsupport/
 - [ ] Brevo domain authenticated; test a registration → OTP lands in inbox
 - [ ] PWA installable (manifest + sw.js served from `/`), 🔔 toggle subscribes, a reply triggers a notification — see PWA_SETUP.md
 - [ ] UFW: `sudo ufw allow 'Nginx Full' && sudo ufw enable` (only 22/80/443 open)
+
+## Audio calls (optional)
+
+Calls are off until a relay is set up **and** the switch is on in the Django admin.
+
+1. `apt install coturn`. Copy `deploy/turnserver.conf` to `/etc/turnserver.conf`, set the public address, and set the secret (`openssl rand -hex 32`). Make it readable by coturn only: `chown root:turnserver` and `chmod 640`.
+2. Copy `deploy/coturn-limits.conf` to `/etc/systemd/system/coturn.service.d/limits.conf`, then `systemctl daemon-reload && systemctl enable --now coturn && systemctl restart coturn`.
+3. Open port 3478 for UDP and TCP in the firewall (and in the hosting provider's firewall, if used). Nothing else.
+4. Put `TURN_URLS` and the same secret as `TURN_SECRET` in `.env`, then restart the app.
+5. In the Django admin, open **Audio call settings** and turn calls on. Turning them off ends calls in progress and hides the button.
+
+The admin's **Calls** page lists every call with its result and how long it took to connect.

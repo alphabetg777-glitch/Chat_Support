@@ -1,4 +1,5 @@
 import { api, upload } from "../api";
+import { CallManager } from "./CallManager";
 import { linkOf } from "./attachments";
 import { createChatSocket } from "./chatSocket";
 import { compressImage } from "./compressImage";
@@ -85,6 +86,11 @@ export class ChatStore {
     });
   }
 
+  calls = new CallManager({
+    send: (data) => !!this.socket?.send(data),
+    onError: (message) => this.onError(message),
+  });
+
   subscribe = (listener) => {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -106,6 +112,7 @@ export class ChatStore {
 
   stop() {
     this.#stopped = true;
+    this.calls.stop();
     this.socket?.stop();
     clearTimeout(this.#receiptTimer);
     this.#receiptTimer = undefined;
@@ -362,6 +369,7 @@ export class ChatStore {
 
   #ready(data) {
     this.#set({ online: new Set(data.online || []), supportOnline: !!data.support_online, storage: data.storage || null });
+    this.calls.ready(data);
     this.#receipts = { delivered: 0, seen: 0 };
     this.#queueReceipt();
     // We are in the live group now, so fetching here leaves no gap.
@@ -372,6 +380,8 @@ export class ChatStore {
 
   #receive(data) {
     if (data.presence) return this.#presence(data.presence);
+    if (data.call) return this.calls.receive(data.call);
+    if (data.calls_enabled !== undefined) return this.calls.setEnabled(data.calls_enabled);
     if (data.storage !== undefined) return this.#set({ storage: data.storage });
     if (data.typing) return this.#setTheirTyping(data.typing.conversation, data.typing.on && (data.typing.recording ? "recording" : "typing"));
     if (data.receipt) {

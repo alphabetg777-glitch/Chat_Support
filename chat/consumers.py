@@ -1,6 +1,7 @@
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
+from . import calls
 from .auth import find_session
 from .storage import check_due, check_storage, storage_warning
 from .receipts import EventLimit, customer_of, mark_received, record_last_seen, valid_id
@@ -23,6 +24,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         self.receipt_limit = EventLimit(40, 10)
         self.typing_limit = EventLimit(20, 10)
         self.last_seen_limit = EventLimit(1, 60)
+        self.call_limit = EventLimit(150, 10) # connecting sends a burst
         self.typing_target = (None, None) # last conversation typed in, and its customer
 
     async def connect(self):
@@ -48,6 +50,8 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                     await self._receipt(kind, content[kind])
             if "typing" in content:
                 await self._typing(content["typing"])
+            if "call" in content:
+                await calls.handle(self, content["call"])
             if "viewing" not in content:
                 return
             viewing = content.get("viewing")
@@ -88,11 +92,15 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         }
         if user.is_staff:
             ready["storage"] = storage_warning()
+            ready["calls_enabled"] = await database_sync_to_async(calls.calls_enabled)()
+        elif incoming := calls.incoming_for(user.id):
+            ready["incoming_call"] = incoming
         await self.send_json(ready)
 
     async def disconnect(self, code):
         if not self.group:
             return
+        calls.left(self.channel_name)
         await self.channel_layer.group_discard(self.group, self.channel_name)
         await self.channel_layer.group_discard(self.session_group, self.channel_name)
 
@@ -153,6 +161,11 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def session_end(self, event):
         await self.close(code=4001) # logged out
+
+    async def call_setting(self, event):
+        await self.send_json({"calls_enabled": event["enabled"]})
+        if not event["enabled"]:
+            await calls.end_calls_of(self.channel_name)
 
     async def chat_update(self, event):
         await self.send_json(event["data"])

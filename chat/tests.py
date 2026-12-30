@@ -17,7 +17,7 @@ from PIL import Image
 
 from .auth import MAX_LOGIN_FAILURES, start_session
 from .consumers import VIEWING, ChatConsumer
-from .models import EmailOTP
+from .models import Call, CallSettings, Conversation, EmailOTP
 from .views import send_otp
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.layers import get_channel_layer
@@ -1269,3 +1269,254 @@ class PreferenceTests(TestCase):
                      {"user": self.other.pk}, {"user_id": self.other.pk}, {"id": 1}, {"accent": "sky", "extra": "x"}):
             self.assertEqual(self.call(self.user, "patch", data).status_code, 400, data)
         self.assertEqual(self.call(self.user, "get").data["accent"], "gold")
+
+
+@override_settings(TURN_URLS=["turn:relay.test:3478"], TURN_SECRET="secret")
+class CallTests(TransactionTestCase):
+    def setUp(self):
+        from . import calls
+        cache.clear()
+        calls.CALLS.clear()
+        self.addCleanup(calls.CALLS.clear)
+        self.addCleanup(cache.clear)
+        self.calls = calls
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.staff2 = User.objects.create_user("staff2", is_staff=True)
+        self.ann, self.ben, self.cat = (User.objects.create_user(n) for n in ("ann", "ben", "cat"))
+        self.chat = {u: Conversation.objects.create(customer=u) for u in (self.ann, self.ben, self.cat)}
+        CallSettings.objects.create(enabled=True)
+
+    def scenario(self, run):
+        """Runs `run(join)`, where `await join(user)` opens a signed-in page."""
+        tokens = {u: start_session(u) for u in (self.staff, self.staff2, self.ann, self.ben, self.cat)}
+
+        async def main():
+            pages = []
+
+            async def join(user):
+                ws = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+                await ws.connect()
+                await ws.send_json_to({"token": tokens[user]})
+                while "ready" not in (ready := await ws.receive_json_from()):
+                    pass
+                ws.ready = ready
+                pages.append(ws)
+                return ws
+            try:
+                await run(join)
+            finally:
+                for ws in pages:
+                    await ws.disconnect()
+                for call in list(self.calls.CALLS.values()):
+                    await self.calls.finish(call, "failed")
+        async_to_sync(main)()
+
+    async def send(self, ws, **call):
+        await ws.send_json_to({"call": call})
+
+    async def get(self, ws, kind):
+        """The next call event, which must be of this kind."""
+        while "call" not in (data := await ws.receive_json_from(timeout=3)):
+            pass
+        self.assertEqual(data["call"]["type"], kind, data)
+        return data["call"]
+
+    async def silent(self, ws):
+        while not await ws.receive_nothing(0.15):
+            self.assertNotIn("call", await ws.receive_json_from())
+
+    async def connect_call(self, agent, customer, user=None):
+        await self.send(agent, type="start", conversation=self.chat[user or self.ann].pk)
+        ringing = await self.get(agent, "ringing")
+        call = (await self.get(customer, "incoming"))["id"]
+        await self.send(customer, type="answer", id=call)
+        accepted = await self.get(customer, "accepted")
+        await self.get(customer, "taken")
+        await self.get(agent, "answered")
+        return ringing, accepted
+
+    def status(self):
+        return sorted(Call.objects.values_list("status", flat=True))
+
+    def test_call_from_start_to_end(self):
+        async def run(join):
+            agent, ann, ben, other = await join(self.staff), await join(self.ann), await join(self.ben), await join(self.staff2)
+            self.assertTrue(agent.ready["calls_enabled"])
+            self.assertNotIn("calls_enabled", ann.ready)
+            ringing, accepted = await self.connect_call(agent, ann)
+            self.assertNotEqual(ringing["key"], accepted["key"])
+            for side in (ringing, accepted):
+                expires, _, _ = side["ice"][0]["username"].partition(":")
+                self.assertTrue(3600 < int(expires) - time.time() < 7200)
+            offer = {"type": "offer", "attempt": 1, "sdp": "v=0\r\na=candidate:1 1 udp 9 192.168.1.5 5 typ host\r\n"
+                                             "a=candidate:2 1 udp 9 9.9.9.9 5 typ relay raddr 81.2.69.1 rport 77\r\n"}
+            await self.send(agent, type="signal", id=ringing["id"], signal=offer)
+            signal = (await self.get(ann, "signal"))["signal"]
+            sdp = signal["sdp"]
+            self.assertEqual(signal["attempt"], 1)
+            self.assertNotIn("192.168.1.5", sdp)
+            self.assertNotIn("81.2.69.1", sdp)
+            self.assertIn("9.9.9.9", sdp)
+            for bad in ({"candidate": "candidate:1 1 udp 9 192.168.1.5 5 typ host", "sdpMid": "0"},
+                        {"type": "offer", "attempt": 1, "sdp": "x" * 30_000}, {"type": "offer", "attempt": "1", "sdp": "x"}, {"type": "other", "sdp": "x"}, "text", None):
+                await self.send(ann, type="signal", id=ringing["id"], signal=bad)
+            await self.silent(agent)
+            # Outsiders can neither listen in, take part nor end it.
+            for page in (ben, other):
+                for kind in ("answer", "end", "decline", "signal", "resume", "connected"):
+                    await self.send(page, type=kind, id=ringing["id"], signal=offer, key=ringing["key"])
+            await self.silent(agent)
+            await self.silent(ann)
+            await self.send(ann, type="connected", id=ringing["id"])
+            await self.send(ann, type="end", id=ringing["id"])
+            for page in (agent, ann):
+                self.assertEqual((await self.get(page, "ended"))["reason"], "ended")
+        self.scenario(run)
+        call = Call.objects.get()
+        self.assertEqual(call.status, "ended")
+        self.assertTrue(call.created <= call.answered_at <= call.connected_at <= call.ended_at)
+
+    def test_customers_cannot_start_calls(self):
+        async def run(join):
+            ann = await join(self.ann)
+            agent = await join(self.staff)
+            await self.send(ann, type="start", conversation=self.chat[self.ann].pk)
+            await self.silent(ann)
+            await self.silent(agent)
+        self.scenario(run)
+        self.assertEqual(self.status(), [])
+
+    def test_answering_in_two_tabs_has_one_winner(self):
+        async def run(join):
+            agent, tab1, tab2 = await join(self.staff), await join(self.ann), await join(self.ann)
+            await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+            call = (await self.get(agent, "ringing"))["id"]
+            for tab in (tab1, tab2):
+                await self.get(tab, "incoming")
+            for tab in (tab1, tab2):
+                await self.send(tab, type="answer", id=call)
+            kinds = []
+            for tab in (tab1, tab2):
+                for _ in range(2):
+                    while "call" not in (data := await tab.receive_json_from()):
+                        pass
+                    kinds.append(data["call"]["type"])
+            self.assertEqual(sorted(kinds), ["accepted", "ended", "taken", "taken"])
+            await self.get(agent, "answered")
+            await self.silent(agent)
+            # The tab that lost can't end or take over the call.
+            loser = tab2 if kinds[0] == "accepted" or kinds[1] == "accepted" else tab1
+            await self.send(loser, type="end", id=call)
+            await self.send(loser, type="resume", id=call, key="guess")
+            await self.silent(agent)
+        self.scenario(run)
+
+    def test_refusals_and_limit(self):
+        async def run(join):
+            async def refused(page, user, text):
+                await self.send(page, type="start", conversation=self.chat[user].pk)
+                self.assertIn(text, (await self.get(page, "refused"))["message"])
+            agent, agent2, ann = await join(self.staff), await join(self.staff2), await join(self.ann)
+            await refused(agent, self.ben, "isn't online")
+            ben = await join(self.ben)
+            await self.connect_call(agent, ann)
+            await refused(agent, self.ben, "already on a call")
+            await refused(agent2, self.ann, "customer is already")
+            await sync_to_async(CallSettings(enabled=True, max_calls=1).save)()
+            await refused(agent2, self.ben, "lines are busy")
+            await sync_to_async(CallSettings(enabled=True, max_calls=2).save)()
+            await self.connect_call(agent2, ben, self.ben)
+            await sync_to_async(CallSettings(enabled=False).save)()
+            agent3 = await join(self.staff)
+            self.assertFalse(agent3.ready["calls_enabled"])
+            await self.send(agent3, type="start", conversation=self.chat[self.ann].pk)
+            self.assertIn("turned off", (await self.get(agent3, "refused"))["message"])
+        self.scenario(run)
+
+    def test_switching_off_ends_calls_and_hides_the_button(self):
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            await self.connect_call(agent, ann)
+            await sync_to_async(CallSettings(enabled=False).save)()
+            await sync_to_async(self.calls.setting_changed)()
+            while "calls_enabled" not in (data := await agent.receive_json_from()):
+                pass
+            self.assertIs(data["calls_enabled"], False)
+            await self.get(agent, "ended")
+            await self.get(ann, "ended")
+            self.assertEqual(self.calls.CALLS, {})
+        self.scenario(run)
+        self.assertEqual(self.status(), ["ended"])
+
+    def test_no_relay_means_no_calls(self):
+        with override_settings(TURN_SECRET=""):
+            self.assertFalse(self.calls.calls_enabled())
+
+    def test_no_answer_decline_and_cancel(self):
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            for action, reason in ((None, "missed"), ("decline", "rejected"), ("end", "cancelled")):
+                with patch.object(self.calls, "RING_SECONDS", 0.1 if action is None else 30):
+                    await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+                    call = (await self.get(agent, "ringing"))["id"]
+                    await self.get(ann, "incoming")
+                    if action:
+                        await self.send(ann if action == "decline" else agent, type=action, id=call)
+                    for page in (agent, ann):
+                        self.assertEqual((await self.get(page, "ended"))["reason"], reason)
+        self.scenario(run)
+        self.assertEqual(self.status(), ["cancelled", "missed", "rejected"])
+
+    def test_page_opened_while_ringing_rings_too(self):
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+            call = (await self.get(agent, "ringing"))["id"]
+            await self.get(ann, "incoming")
+            late = await join(self.ann)
+            self.assertEqual(late.ready["incoming_call"]["id"], call)
+        self.scenario(run)
+
+    def test_dropped_connection_may_return_and_otherwise_ends_the_call(self):
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            _, accepted = await self.connect_call(agent, ann)
+            await ann.disconnect()
+            back = await join(self.ann)
+            await self.send(back, type="resume", id=accepted["id"], key="wrong")
+            await self.silent(back)
+            await self.send(back, type="resume", id=accepted["id"], key=accepted["key"])
+            self.assertTrue((await self.get(back, "resumed"))["active"])
+            call = self.calls.CALLS[accepted["id"]]
+            self.assertEqual(list(call.timers), ["limit"])
+            with patch.object(self.calls, "RETURN_SECONDS", 0.1):
+                await agent.disconnect()
+                self.assertEqual((await self.get(back, "ended"))["reason"], "dropped")
+        self.scenario(run)
+        self.assertEqual(self.status(), ["dropped"])
+
+    def test_restart_leaves_no_call_unfinished(self):
+        Call.objects.create(conversation=self.chat[self.ben], status="active")
+
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            await self.connect_call(agent, ann)
+        self.scenario(run)
+        self.assertEqual(self.status().count("failed"), 2) # the old one, and ours cut off by the test
+        self.assertFalse(Call.objects.filter(status="active").exists())
+
+    def test_admin_switch(self):
+        boss = User.objects.create_superuser("boss", password="pw-For-test1")
+        self.client.force_login(boss)
+        with patch("chat.admin.setting_changed") as changed:
+            page = self.client.get("/admin/chat/callsettings/1/change/")
+            self.assertContains(page, "Audio calls on")
+            self.client.post("/admin/chat/callsettings/1/change/", {"max_calls": 2})
+        changed.assert_called_once()
+        self.assertFalse(CallSettings.current().enabled)
+        self.assertEqual(self.client.post("/admin/chat/callsettings/1/change/", {"max_calls": 9}).status_code, 200) # refused
+        self.assertEqual(CallSettings.current().max_calls, 2)
+        Call.objects.create(conversation=self.chat[self.ann], status="ended")
+        self.assertContains(self.client.get("/admin/chat/call/"), "ann")
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get("/admin/chat/callsettings/").status_code, 403)

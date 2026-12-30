@@ -39,7 +39,7 @@ from .auth import (AuthThrottle, DailyDocumentThrottle, DailyImageThrottle, Dail
                    DocumentThrottle, ImageThrottle, MessageThrottle, VoiceThrottle,
                    record_failure, start_session, too_many_failures)
 from .files import check_orphan_files
-from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
+from .models import Call, CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
 from .uploads import (MAX_DOCUMENT_SIZE, MAX_VOICE_SIZE, display_name, document_extension,
                       voice_extension, voice_seconds)
 
@@ -133,6 +133,7 @@ def cleanup_old_messages():
     expired = Message.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).order_by("id")
     while ids := list(expired.values_list("pk", flat=True)[:CLEANUP_BATCH]):
         Message.objects.filter(pk__in=ids).delete()
+    Call.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).delete()
     check_orphan_files()
 
 

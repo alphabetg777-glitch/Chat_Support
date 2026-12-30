@@ -798,6 +798,73 @@ textarea {
   font-size: 14px;
 }
 
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---- Audio call: above chats and dialogs ---- */
+
+.call-panel {
+  position: fixed;
+  top: calc(12px + env(safe-area-inset-top));
+  left: 50%;
+  z-index: 110;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  width: min(440px, calc(100vw - 24px));
+  padding: 12px 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.call-panel.incoming {
+  border-color: var(--success);
+}
+
+.call-panel .who {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 100px;
+}
+
+.call-buttons {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.call-panel strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-panel small {
+  color: var(--text-2);
+}
+
+.call-panel [role="timer"] {
+  font-variant-numeric: tabular-nums;
+}
+
+.call-answer {
+  background: var(--success);
+  color: #17140c;
+}
+
+.call-end {
+  background: #b3363b;
+  color: #fff;
+}
+
 /* Support on a phone: name and status get the full width, buttons go below */
 @media (max-width: 560px) {
   .chat .chat-head {

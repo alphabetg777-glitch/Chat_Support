@@ -157,6 +157,11 @@ MEDIA_ROOT = BASE_DIR / "media"
 # Private Nginx location that sends chat files (see deploy/nginx.conf). Without
 # it Django sends them itself: fine for development, slow for a live server.
 MEDIA_ACCEL_PREFIX = os.environ.get("MEDIA_ACCEL_PREFIX", "")
+# Audio calls: the relay (coturn, see deploy/turnserver.conf) that carries the
+# sound, and the secret it shares with us. Calls stay off without them; the
+# on/off switch is in the Django admin.
+TURN_URLS = [u.strip() for u in os.environ.get("TURN_URLS", "").split(",") if u.strip()]
+TURN_SECRET = os.environ.get("TURN_SECRET", "")
 # Support is warned when the server has this much disk space left, or less.
 LOW_STORAGE_GB = float(os.environ.get("LOW_STORAGE_GB", "5"))
 # Let the daily cleanup remove chat files that no message uses. Until then it

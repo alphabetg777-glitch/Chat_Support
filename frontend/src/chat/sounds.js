@@ -3,7 +3,10 @@
 const SOUNDS = {
   soft: [[440, 0, 0.18, 0.12], [587, 0.1, 0.28, 0.1]],
   ding: [[1175, 0, 0.7, 0.16], [2350, 0, 0.35, 0.05]],
+  ring: [[660, 0, 0.35, 0.2], [880, 0.2, 0.35, 0.2], [660, 0.6, 0.35, 0.2], [880, 0.8, 0.5, 0.2]],
+  ringback: [[425, 0, 0.9, 0.05]],
 };
+const RING_EVERY = 3000;
 const GAP = 1500; // ms between sounds, so a burst of messages makes one
 
 let context = null;
@@ -48,6 +51,21 @@ export function playSound(name) {
   if (!SOUNDS[name] || context?.state !== "running" || Date.now() - lastPlayed < GAP) return;
   lastPlayed = Date.now();
   start(name);
+}
+
+// For a call: repeats until the returned function is called. Rings whatever the
+// message sound is set to; silent while the browser doesn't allow sound.
+export function startRinging(name) {
+  const once = () => {
+    if (context?.state === "running") start(name);
+    if (name === "ring") navigator.vibrate?.([400, 200, 400]);
+  };
+  once();
+  const timer = setInterval(once, RING_EVERY);
+  return () => {
+    clearInterval(timer);
+    if (name === "ring") navigator.vibrate?.(0);
+  };
 }
 
 // When choosing one in the settings.

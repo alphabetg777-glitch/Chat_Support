@@ -111,7 +111,7 @@ export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online, lastSeen,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
   typing, onTyping, onStopTyping, onAtBottom,
-  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen, onSearch, onLoadMedia,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen, onSearch, onLoadMedia, onCall, inCall,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
@@ -222,6 +222,10 @@ export default function ChatPanel({
             {conversation.is_open ? "Conversation open" : "Conversation closed"}
           </small>
         </div>
+        {onCall && (
+          <button className="icon-btn" onClick={() => onCall(conversation.id)} disabled={!online || inCall} aria-label="Start an audio call"
+            title={online ? "Start an audio call" : "The customer isn't online"}>📞</button>
+        )}
         <button className="icon-btn" onClick={onSearch} aria-label="Search this chat" title="Search this chat">🔍</button>
         <button className="icon-btn" onClick={() => setGalleryOpen(true)} aria-label="Photos, files and links" title="Photos, files and links">🗂️</button>
         {onClose && <button className="icon-btn" onClick={onClose} aria-label="Minimize support chat">×</button>}

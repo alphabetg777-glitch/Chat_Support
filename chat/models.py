@@ -66,6 +66,13 @@ class SavedMessage(models.Model):
         constraints = [models.UniqueConstraint(fields=["user", "message"], name="saved_once_per_user")]
 
 
+class CustomerPresence(models.Model):
+    """When a customer was last online, for support. Support's own times are
+    not recorded."""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="presence")
+    last_seen = models.DateTimeField()
+
+
 class CompanyConfig(models.Model):
     """Singleton row — company name and logo shown across the UI, editable via the admin."""
     company_name = models.CharField(max_length=120, default="Alphabet-777")

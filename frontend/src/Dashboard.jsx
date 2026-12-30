@@ -12,6 +12,7 @@ import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
 import PromoPopup from "./components/PromoPopup";
 import SavedMessages from "./components/SavedMessages";
+import SearchMessages from "./components/SearchMessages";
 import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./push";
 
 export default function Dashboard({ user, company, logo, onLogout, onShowAuth }) {
@@ -26,6 +27,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   const widgetRef = useRef(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [savedOpen, setSavedOpen] = useState(false);
+  const [searching, setSearching] = useState(null); // { conversation }, or null when closed
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
@@ -43,7 +45,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
       onShowAuth("login");
     },
   }));
-  const { chats, threads, outbox, unread, online, supportOnline, typing, pins, focus, status, activeId, loadError } =
+  const { chats, threads, outbox, unread, online, lastSeen, supportOnline, storage, typing, pins, focus, status, activeId, loadError } =
     useSyncExternalStore(store.subscribe, store.getState);
   const thread = threads[activeId] || EMPTY_THREAD;
   const messages = useMemo(() => visibleMessages(thread, outbox, activeId), [thread, outbox, activeId]);
@@ -170,8 +172,10 @@ const GAMES = [
     }
   }
 
-  function openSaved(message) {
+  // From the saved list or search results.
+  function openMessage(message) {
     setSavedOpen(false);
+    setSearching(null);
     if (user.is_admin) setTab("chat");
     else setChatOpen(true);
     store.goToMessage(message.conversation, message.id);
@@ -233,6 +237,8 @@ const GAMES = [
     onGoLive: store.goLive,
     onLoadNewer: store.loadNewer,
     onRefreshLink: store.refreshLink,
+    onLoadMedia: store.loadMedia,
+    onSearch: () => setSearching({ conversation: active }),
     onReact: (id, emoji) => attempt(() => store.react(id, emoji)),
     onPin: (id, on) => attempt(() => store.pin(id, on)),
     onSave: (id, on) => attempt(() => store.save(id, on)),
@@ -293,10 +299,20 @@ const GAMES = [
               {pushState === "denied" ? "🔕" : "🔔"}
             </button>
           )}
+          {user.is_admin && (
+            <button className="btn btn-outline btn-sm" onClick={() => setSearching({ conversation: null })} aria-label="Search all messages" title="Search all messages">🔍</button>
+          )}
           <button className="btn btn-outline btn-sm" onClick={() => setSavedOpen(true)} aria-label="Saved messages" title="Saved messages">🔖</button>
           <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
         </div>
       </header>
+      )}
+
+      {user?.is_admin && storage && (
+        <div className="storage-warning" role="alert">
+          <strong>⚠️ Server storage is low: {storage.free_gb} GB left.</strong> If it runs out, messages and photos will stop
+          working. Please tell the person who looks after the server.
+        </div>
       )}
 
       {!user?.is_admin && (
@@ -331,6 +347,7 @@ const GAMES = [
               onBack={user?.is_admin ? () => store.select(null) : null}
               onToggleOpen={user?.is_admin ? toggleOpen : null}
               online={user?.is_admin ? online.has(active.customer_id) : supportOnline}
+              lastSeen={lastSeen[active.customer_id]}
             />
           ) : (
             <div className="empty">
@@ -374,8 +391,13 @@ const GAMES = [
       )}
 
       {savedOpen && (
-        <SavedMessages user={user} load={store.loadSaved} onOpen={openSaved} onClose={() => setSavedOpen(false)}
+        <SavedMessages user={user} load={store.loadSaved} onOpen={openMessage} onClose={() => setSavedOpen(false)}
           onUnsave={(id) => attempt(() => store.save(id, false))} />
+      )}
+
+      {searching && (
+        <SearchMessages user={user} conversation={searching.conversation} search={store.search} onOpen={openMessage}
+          onClose={() => setSearching(null)} />
       )}
 
       {deleteMessageId && (

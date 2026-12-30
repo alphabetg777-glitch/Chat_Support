@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { linkExpired } from "../chat/attachments";
 import { copyText } from "../chat/copyText";
+import { lastSeenLabel } from "../chat/lastSeen";
 import { quoteFrom } from "../chat/messageList";
 import Avatar from "./Avatar";
 import Composer from "./Composer";
 import DocumentMessage from "./DocumentMessage";
+import Gallery from "./Gallery";
 import MessageFooter from "./MessageFooter";
 import MessageQuote from "./MessageQuote";
 import Modal from "./Modal";
+import PhotoViewer from "./PhotoViewer";
 import PinnedBanner from "./PinnedBanner";
 import { useToast } from "./Toast";
 import VoiceMessage from "./VoiceMessage";
@@ -105,14 +108,15 @@ function useChatScroll(conversationId, messages, live, onLoadOlder, onLoadNewer)
 const keyOf = (m) => m.client_id || m.id;
 
 export default function ChatPanel({
-  user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
+  user, conversation, messages, loaded, failed, hasMore, reconnecting, online, lastSeen,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
   typing, onTyping, onStopTyping, onAtBottom,
-  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen, onSearch, onLoadMedia,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
-  const [lightbox, setLightbox] = useState(null);
+  const [photo, setPhoto] = useState(null); // the message whose photo is open
+  const [galleryOpen, setGalleryOpen] = useState(false);
   const [untrusted, setUntrusted] = useState(null); // a customer's document support is about to open
   const [drafts] = useState(() => new Map()); // unsent text per conversation
   const [replyIds, setReplyIds] = useState({}); // conversation id -> message being replied to
@@ -151,6 +155,11 @@ export default function ChatPanel({
   async function copy(text) {
     if (await copyText(text)) toast("Copied.");
     else toast("Couldn't copy the message.", "error");
+  }
+
+  function openDocument(m) {
+    if (user.is_admin && !m.from_admin) setUntrusted(m);
+    else download(m);
   }
 
   async function download(m) {
@@ -208,11 +217,13 @@ export default function ChatPanel({
         <div className="who">
           <strong>{talkingTo}</strong>
           <small>
-            {reconnecting ? "Reconnecting…" : online ? "Online" : "Offline"}
+            {reconnecting ? "Reconnecting…" : online ? "Online" : lastSeen ? lastSeenLabel(lastSeen) : "Offline"}
             {" · "}
             {conversation.is_open ? "Conversation open" : "Conversation closed"}
           </small>
         </div>
+        <button className="icon-btn" onClick={onSearch} aria-label="Search this chat" title="Search this chat">🔍</button>
+        <button className="icon-btn" onClick={() => setGalleryOpen(true)} aria-label="Photos, files and links" title="Photos, files and links">🗂️</button>
         {onClose && <button className="icon-btn" onClick={onClose} aria-label="Minimize support chat">×</button>}
         {onToggleOpen && (
           <button className="btn btn-outline btn-sm" onClick={onToggleOpen}>
@@ -282,11 +293,11 @@ export default function ChatPanel({
                             loading="lazy"
                             onLoad={onImageLoad}
                             onError={() => !m.pending && onRefreshLink(conversation.id, m.id, m.image)}
-                            onClick={() => setLightbox(m.image)}
+                            onClick={() => setPhoto(m)}
                           />
                         )}
                         {m.audio && <VoiceMessage audio={m.audio} onLinkExpired={() => onRefreshLink(conversation.id, m.id, m.audio.url)} />}
-                        {m.file && <DocumentMessage file={m.file} onOpen={() => (user.is_admin && !m.from_admin ? setUntrusted(m) : download(m))} />}
+                        {m.file && <DocumentMessage file={m.file} onOpen={() => openDocument(m)} />}
                         {m.text}
                         <MessageFooter message={m} own={b.from_admin === user.is_admin} user={user} time={timeLabel(m.created)} on={handlers} />
                       </>
@@ -309,6 +320,11 @@ export default function ChatPanel({
         replyTo={replyMessage && { message: replyMessage, quote: quoteFrom(replyMessage), name: sideName(replyMessage.from_admin) }}
         onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} onScreen={onScreen} />
 
+      {galleryOpen && (
+        <Gallery load={onLoadMedia} onPhoto={setPhoto} onDocument={openDocument} onClose={() => setGalleryOpen(false)}
+          onGoTo={(id) => { setGalleryOpen(false); goTo(id); }} />
+      )}
+
       {untrusted && (
         <Modal title="Open a customer's document?" confirmLabel="Download" onConfirm={() => download(untrusted)} onClose={() => setUntrusted(null)}>
           “{untrusted.file.name}” was sent by {conversation.customer} and has not been scanned for viruses. Only open it if you
@@ -316,11 +332,7 @@ export default function ChatPanel({
         </Modal>
       )}
 
-      {lightbox && (
-        <div className="lightbox" onClick={() => setLightbox(null)}>
-          <img src={lightbox} alt="attachment" />
-        </div>
-      )}
+      {photo && <PhotoViewer message={photo} onClose={() => setPhoto(null)} />}
     </section>
   );
 }

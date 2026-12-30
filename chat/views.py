@@ -16,7 +16,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Exists, OuterRef, Q, Subquery
+from django.db.models import Exists, F, OuterRef, Q, Subquery
 from django.core.mail.backends.smtp import EmailBackend
 from django.core.validators import validate_email
 from django.shortcuts import get_object_or_404
@@ -287,12 +287,15 @@ def send_push(user, chat):
     """Deliver a Web Push notification to every active subscription of `user`.
     Payload stays generic — no message content, so lock screens stay private."""
     title = "New message from Support" if not user.is_staff else f"New message from {chat.customer.username}"
-    payload = json.dumps({
+    push_to(user, {
         "title" : title,
         "body" : "You have a new message. Tap to view your conversation.",
         "url" : f"/?conv={chat.id}",
-        "icon" : "/icons/icon-192.png",
     })
+
+
+def push_to(user, notification):
+    payload = json.dumps({ **notification, "icon" : "/icons/icon-192.png" })
     for sub in PushSubscription.objects.filter(user=user):
         if not is_push_service(sub.endpoint): # saved before endpoints were checked
             sub.delete()
@@ -448,10 +451,11 @@ def logout(request):
 def conversations(request):
     schedule_cleanup()
     if request.user.is_staff:
-        chats = Conversation.objects.all()
-    else:
-        Conversation.objects.get_or_create(customer = request.user)
-        chats = Conversation.objects.filter(customer = request.user)
+        # Only here, not in conversation_data(): that is also broadcast to customers.
+        chats = with_last_message(Conversation.objects.annotate(last_seen=F("customer__presence__last_seen")))
+        return Response([{ **conversation_data(c), "last_seen" : c.last_seen } for c in chats])
+    Conversation.objects.get_or_create(customer = request.user)
+    chats = Conversation.objects.filter(customer = request.user)
     return Response([conversation_data(c) for c in with_last_message(chats)])
 
 

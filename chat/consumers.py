@@ -2,7 +2,8 @@ from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
 from .auth import find_session
-from .receipts import EventLimit, customer_of, mark_received, valid_id
+from .storage import check_due, check_storage, storage_warning
+from .receipts import EventLimit, customer_of, mark_received, record_last_seen, valid_id
 
 session_for = database_sync_to_async(find_session)
 
@@ -21,6 +22,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         super().__init__(*args, **kwargs)
         self.receipt_limit = EventLimit(40, 10)
         self.typing_limit = EventLimit(20, 10)
+        self.last_seen_limit = EventLimit(1, 60)
         self.typing_target = (None, None) # last conversation typed in, and its customer
 
     async def connect(self):
@@ -35,6 +37,12 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             # conversation this user is actively reading.
             if "ping" in content:
                 await self.send_json({"pong": 1})
+                if check_due():
+                    from .views import run_in_background
+                    run_in_background(check_storage)
+                # In case the server stops before this customer disconnects
+                if not self.user.is_staff and self.last_seen_limit.allow():
+                    await database_sync_to_async(record_last_seen)(self.user.id)
             for kind in ("delivered", "seen"):
                 if kind in content:
                     await self._receipt(kind, content[kind])
@@ -73,11 +81,14 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         if was_offline:
             await self._broadcast_presence(user, True)
 
-        await self.send_json({
+        ready = {
             "ready" : True,
             "online" : [uid for uid in ONLINE if uid not in ONLINE_ADMINS],
             "support_online" : bool(ONLINE_ADMINS),
-        })
+        }
+        if user.is_staff:
+            ready["storage"] = storage_warning()
+        await self.send_json(ready)
 
     async def disconnect(self, code):
         if not self.group:
@@ -95,7 +106,9 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             ONLINE_ADMINS.discard(self.user.id)
             if not ONLINE_ADMINS:
                 await self._notify_customers_support(False)
-        await self._broadcast_presence(self.user, False)
+        last_seen = None if self.user.is_staff else await database_sync_to_async(record_last_seen)(self.user.id)
+        if self.user.id not in ONLINE: # may have reconnected meanwhile
+            await self._broadcast_presence(self.user, False, last_seen)
 
     async def _receipt(self, kind, data):
         # Customers only: support's reading is neither recorded nor shared.
@@ -126,10 +139,11 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             typing["recording"] = True
         await self.channel_layer.group_send(group, { "type" : "chat.update", "data" : { "typing" : typing }})
 
-    async def _broadcast_presence(self, user, online):
-        await self.channel_layer.group_send("admins", { "type" : "chat.update", "data" : {
-            "presence" : { "user_id" : user.id, "online" : online, "is_admin" : user.is_staff },
-        }})
+    async def _broadcast_presence(self, user, online, last_seen=None):
+        presence = { "user_id" : user.id, "online" : online, "is_admin" : user.is_staff }
+        if last_seen:
+            presence["last_seen"] = last_seen.isoformat()
+        await self.channel_layer.group_send("admins", { "type" : "chat.update", "data" : { "presence" : presence }})
 
     async def _notify_customers_support(self, online):
         for uid in list(ONLINE): # copied: others may connect while we await

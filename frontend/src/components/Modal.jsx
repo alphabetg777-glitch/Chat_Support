@@ -1,15 +1,10 @@
-import { useEffect } from "react";
+import { createPortal } from "react-dom";
+import { useEscape } from "./useEscape";
 
 export default function Modal({ title, children, confirmLabel = "Confirm", danger, onConfirm, onClose }) {
-  useEffect(() => {
-    function onKey(e) {
-      if (e.key === "Escape") onClose();
-    }
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscape(onClose);
 
-  return (
+  return createPortal(
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <h3>{title}</h3>
@@ -21,6 +16,7 @@ export default function Modal({ title, children, confirmLabel = "Confirm", dange
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

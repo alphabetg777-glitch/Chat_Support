@@ -121,6 +121,10 @@ class ActionThrottle(SimpleRateThrottle):
         return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
 
 
+class SearchThrottle(ActionThrottle):
+    scope = "search"
+
+
 class ImageThrottle(MessageThrottle):
     scope = "image"
 

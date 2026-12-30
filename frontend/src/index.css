@@ -767,6 +767,26 @@ textarea {
   color: var(--text-2);
 }
 
+.storage-warning {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  font-size: 14px;
+}
+
+/* Support on a phone: name and status get the full width, buttons go below */
+@media (max-width: 560px) {
+  .chat .chat-head {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .chat .chat-head .who {
+    flex-basis: calc(100% - 110px);
+  }
+}
+
 .back-btn {
   display: none;
 }
@@ -1062,7 +1082,7 @@ textarea {
   font-size: 13px;
 }
 
-.pinned ul, .saved ul {
+.pinned ul, .results {
   flex: 1;
   min-width: 0;
   margin: 0;
@@ -1089,25 +1109,25 @@ textarea {
   white-space: nowrap;
 }
 
-.modal.saved {
+.modal.dialog {
   display: flex;
   flex-direction: column;
   width: min(520px, calc(100vw - 32px));
   max-height: calc(100vh - 64px);
 }
 
-.saved ul {
+.results {
   overflow-y: auto;
   margin-bottom: 16px;
 }
 
-.saved li {
+.results li {
   display: flex;
   align-items: center;
   border-top: 1px solid var(--border);
 }
 
-.saved-open {
+.result-open {
   flex: 1;
   min-width: 0;
   padding: 10px 4px;
@@ -1117,18 +1137,99 @@ textarea {
   text-align: left;
 }
 
-.saved-open small, .saved-open span {
+.result-open small, .result-open span {
   display: block;
 }
 
-.saved-open small {
+.result-open small {
   color: var(--text-2);
 }
 
-.saved-open span {
+.result-open span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.results mark {
+  border-radius: 3px;
+  background: var(--accent);
+  color: #17120a;
+}
+
+.dialog:focus {
+  outline: none;
+}
+
+.search-dialog form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.search-dialog p:empty {
+  display: none;
+}
+
+.gallery-items {
+  min-height: 0;
+  overflow-y: auto;
+  margin: 12px 0 16px;
+}
+
+.photo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 6px;
+}
+
+.photo-grid button {
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  border: none;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.photo-grid img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.gallery-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.gallery-row a {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.gallery-row small {
+  color: var(--text-2);
+}
+
+.link-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+}
+
+.lightbox-actions {
+  position: absolute;
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  display: flex;
+  gap: 10px;
 }
 
 .msg .meta {

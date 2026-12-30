@@ -1,10 +1,14 @@
-"""Live chat events that arrive over the socket: receipts and typing."""
+"""What the live connection tells us: receipts, typing and when customers were online."""
+import logging
 import time
 
+from django.db import DatabaseError
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import Conversation, Message
+from .models import Conversation, CustomerPresence, Message
+
+logger = logging.getLogger(__name__)
 
 
 def valid_id(value):
@@ -27,6 +31,17 @@ def mark_received(customer_id, conversation_id, up_to, seen):
 
 def customer_of(conversation_id):
     return Conversation.objects.filter(pk=conversation_id).values_list("customer_id", flat=True).first()
+
+
+def record_last_seen(customer_id):
+    """Returns the time. Never raises: it must not get in the way of connecting
+    or disconnecting, and the account may just have been deleted."""
+    now = timezone.now()
+    try:
+        CustomerPresence.objects.update_or_create(user_id=customer_id, defaults={"last_seen": now})
+    except DatabaseError:
+        logger.warning("Could not record when customer %s was last online", customer_id)
+    return now
 
 
 class EventLimit:

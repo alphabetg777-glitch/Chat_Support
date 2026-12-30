@@ -7,6 +7,7 @@ import {
   quoteFrom, remove, upsert, windowAround,
 } from "./messageList";
 
+export const FIND_PAGE_SIZE = 50; // results per page from search and the gallery
 const SEND_TIMEOUT = 20_000;
 const UPLOAD_TIMEOUT = 5 * 60_000;
 const LOAD_TIMEOUT = 20_000;
@@ -36,7 +37,9 @@ export class ChatStore {
     outbox: [],    // messages not confirmed by the server, oldest first
     unread: {},
     online: new Set(),
+    lastSeen: {},  // customer id -> when they went offline; support only
     supportOnline: false,
+    storage: null, // { free_gb } while the server is low on space; support only
     pins: {},      // conversation id -> pinned messages, newest pin first
     focus: null,   // { conversation, id }: a message to scroll to
     typing: {},    // conversation id -> "typing" or "recording" (a voice note)
@@ -138,7 +141,9 @@ export class ChatStore {
     }
     const first = !this.#listed;
     this.#listed = true;
-    this.#set({ chats, unread, loadError: "" });
+    const lastSeen = { ...this.state.lastSeen };
+    for (const c of list) if (c.last_seen) lastSeen[c.customer_id] = c.last_seen;
+    this.#set({ chats, unread, lastSeen, loadError: "" });
 
     if (first && !this.state.activeId) {
       if (chats.some((c) => c.id === this.initialConversation)) this.select(this.initialConversation);
@@ -355,7 +360,7 @@ export class ChatStore {
   /* ---- live updates ---- */
 
   #ready(data) {
-    this.#set({ online: new Set(data.online || []), supportOnline: !!data.support_online });
+    this.#set({ online: new Set(data.online || []), supportOnline: !!data.support_online, storage: data.storage || null });
     this.#receipts = { delivered: 0, seen: 0 };
     this.#queueReceipt();
     // We are in the live group now, so fetching here leaves no gap.
@@ -366,6 +371,7 @@ export class ChatStore {
 
   #receive(data) {
     if (data.presence) return this.#presence(data.presence);
+    if (data.storage !== undefined) return this.#set({ storage: data.storage });
     if (data.typing) return this.#setTheirTyping(data.typing.conversation, data.typing.on && (data.typing.recording ? "recording" : "typing"));
     if (data.receipt) {
       const thread = this.state.threads[data.receipt.conversation];
@@ -402,6 +408,7 @@ export class ChatStore {
       if (p.online) online.add(p.user_id);
       else online.delete(p.user_id);
       this.#set({ online });
+      if (p.last_seen) this.#set({ lastSeen: { ...this.state.lastSeen, [p.user_id]: p.last_seen } });
     }
   }
 
@@ -563,6 +570,19 @@ export class ChatStore {
   }
 
   loadSaved = (before) => this.#get(`saved/${before ? `?before=${before}` : ""}`);
+
+  /* ---- finding things; errors are the caller's to show ---- */
+
+  search = (query, conversation, before) => {
+    const params = new URLSearchParams({ q: query });
+    if (conversation) params.set("conversation", conversation);
+    if (before) params.set("before", before);
+    return this.#get(`search/?${params}`);
+  };
+
+  // kind: "photos", "files" or "links"
+  loadMedia = (kind, before) =>
+    this.#get(`conversations/${this.state.activeId}/media/?kind=${kind}${before ? `&before=${before}` : ""}`);
 
   #change(path, on, body) {
     return api(path, { token: this.user.token, method: on ? "PUT" : "DELETE", body, timeout: LOAD_TIMEOUT });

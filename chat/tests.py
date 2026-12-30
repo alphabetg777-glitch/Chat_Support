@@ -1065,3 +1065,180 @@ class DocumentAndVoiceTests(TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             message.delete()
         self.assertFalse(os.path.exists(path))
+
+
+class SearchAndMediaTests(TestCase):
+    def setUp(self):
+        from .models import Conversation, Message
+        cache.clear()
+        self.addCleanup(patch.stopall)
+        patch("chat.views.run_in_background").start()
+        self.customer, self.other = User.objects.create_user("customer"), User.objects.create_user("other")
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.chat, self.other_chat = (Conversation.objects.create(customer=u) for u in (self.customer, self.other))
+        def add(chat, text="", **extra):
+            return Message.objects.create(conversation=chat, sender=chat.customer, text=text, **extra)
+        self.add = add
+        self.mine = add(self.chat, "Where is my REFUND? 100% sure")
+        self.theirs = add(self.other_chat, "refund please")
+
+    def get(self, user, path):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client.get(f"/api/{path}")
+
+    def found(self, user, query):
+        return [r["message"]["id"] for r in self.get(user, f"search/?{query}").data]
+
+    def test_search_stays_within_what_each_person_may_see(self):
+        self.assertEqual(self.found(self.staff, "q=refund"), [self.theirs.pk, self.mine.pk])
+        self.assertEqual(self.found(self.staff, f"q=refund&conversation={self.chat.pk}"), [self.mine.pk])
+        self.assertEqual(self.found(self.customer, "q=refund"), [self.mine.pk])
+        self.assertEqual(self.get(self.customer, f"search/?q=refund&conversation={self.other_chat.pk}").status_code, 404)
+        self.mine.hidden_for.add(self.staff)
+        self.assertEqual(self.found(self.staff, "q=refund"), [self.theirs.pk])
+        self.assertEqual(self.found(self.customer, "q=refund"), [self.mine.pk])
+        self.assertIn(APIClient().get("/api/search/?q=refund").status_code, (401, 403))
+
+    def test_search_matches_plainly_and_covers_document_names(self):
+        document = self.add(self.chat, file="chat_files/x.pdf", file_name="Invoice March.pdf")
+        self.assertEqual(self.found(self.staff, "q=invoice"), [document.pk])
+        self.assertEqual(self.found(self.staff, "q=100%25"), [self.mine.pk]) # % and _ are not wildcards
+        self.assertEqual(self.found(self.staff, "q=r_fund"), [])
+        self.assertEqual(self.found(self.staff, "q=%27%20OR%201=1"), [])
+        for query in ("", "q=a", "q=%20a%20", "q=" + "a" * 101, "q=a%00b", "q=ab&before=x", "q=ab&conversation=-1", f"q=ab&before={2 ** 70}"):
+            self.assertEqual(self.get(self.staff, f"search/?{query}").status_code, 400, query)
+
+    def test_search_pages_and_query_count(self):
+        from .search import PAGE_SIZE
+        ids = [self.add(self.chat, "needle").pk for _ in range(PAGE_SIZE + 5)][::-1]
+        with self.assertNumQueries(2): # messages, reactions
+            self.assertEqual(self.found(self.staff, "q=needle"), ids[:PAGE_SIZE])
+        self.assertEqual(self.found(self.staff, f"q=needle&before={ids[PAGE_SIZE - 1]}"), ids[PAGE_SIZE:])
+
+    def test_search_is_rate_limited(self):
+        codes = [self.get(self.customer, "search/?q=refund").status_code for _ in range(31)]
+        self.assertEqual(codes, [200] * 30 + [429])
+
+    def test_media_lists_each_kind(self):
+        photo = self.add(self.chat, image="chat_images/a.png")
+        document = self.add(self.chat, file="chat_files/x.pdf", file_name="x.pdf")
+        self.add(self.chat, file="chat_files/v.webm", audio_seconds=5) # a voice note is none of these
+        link = self.add(self.chat, "see https://a.example/x?y=1, or http://b.example. javascript:alert(1)")
+        self.add(self.other_chat, "https://secret.example", image="chat_images/b.png")
+        path = f"conversations/{self.chat.pk}/media/"
+        for user in (self.staff, self.customer):
+            for kind, message in (("photos", photo), ("files", document), ("links", link)):
+                self.assertEqual([m["id"] for m in self.get(user, f"{path}?kind={kind}").data], [message.pk])
+        self.assertEqual(self.get(self.staff, f"{path}?kind=links").data[0]["links"], ["https://a.example/x?y=1", "http://b.example"])
+        self.assertEqual(self.get(self.other, f"{path}?kind=photos").status_code, 404)
+        for query in ("", "?kind=all", "?kind=photos&before=x"):
+            self.assertEqual(self.get(self.staff, path + query).status_code, 400)
+        photo.hidden_for.add(self.staff)
+        self.assertEqual(self.get(self.staff, f"{path}?kind=photos").data, [])
+
+    def test_only_web_links_are_picked_out(self):
+        from .search import links_in
+        self.assertEqual(links_in("(https://a.example/b) HTTPS://A.example ftp://x.example data:text/html,x https:// http://[bad"),
+                         ["https://a.example/b", "HTTPS://A.example"])
+
+    def test_last_seen_is_for_support_only(self):
+        from .receipts import record_last_seen
+        seen = record_last_seen(self.customer.pk)
+        chats = {c["customer"]: c for c in self.get(self.staff, "conversations/").data}
+        self.assertEqual((chats["customer"]["last_seen"], chats["other"]["last_seen"]), (seen, None))
+        self.assertNotIn("last_seen", self.get(self.customer, "conversations/").data[0])
+        with self.assertNumQueries(1):
+            self.get(self.staff, "conversations/")
+
+
+class LastSeenSocketTests(TransactionTestCase):
+    def test_disconnecting_tells_support_and_nobody_else(self):
+        from .models import CustomerPresence
+        customer, other = User.objects.create_user("customer"), User.objects.create_user("other")
+        staff = User.objects.create_user("staff", is_staff=True)
+        tokens = {u: start_session(u) for u in (staff, other, customer)}
+
+        async def run():
+            ws = {}
+            for u, token in tokens.items():
+                ws[u] = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+                await ws[u].connect()
+                await ws[u].send_json_to({"token": token})
+                while "ready" not in await ws[u].receive_json_from():
+                    pass
+            await ws[customer].disconnect()
+            while (event := await ws[staff].receive_json_from()).get("presence", {}).get("online") is not False:
+                pass
+            self.assertTrue(await ws[other].receive_nothing())
+            await ws[staff].disconnect()
+            self.assertEqual(await ws[other].receive_json_from(), {"presence": {"support_online": False}})
+            await ws[other].disconnect()
+            return event["presence"]
+        presence = async_to_sync(run)()
+        self.assertEqual(presence["user_id"], customer.pk)
+        saved = CustomerPresence.objects.get(user=customer).last_seen
+        self.assertEqual(presence["last_seen"], saved.isoformat())
+        self.assertFalse(CustomerPresence.objects.filter(user=staff).exists())
+
+    def test_a_deleted_account_does_not_break_disconnecting(self):
+        from .receipts import record_last_seen
+        with self.assertLogs("chat.receipts", "WARNING"):
+            record_last_seen(987654)
+
+
+class StorageWarningTests(TransactionTestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.addCleanup(patch.stopall)
+        self.disk = patch("chat.storage.shutil.disk_usage").start()
+        self.push = patch("chat.views.push_to").start()
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.customer = User.objects.create_user("customer")
+
+    def free(self, gb):
+        self.disk.return_value.free = int(gb * 1024 ** 3)
+
+    def test_threshold(self):
+        from .storage import storage_warning
+        for gb, expected in ((5.01, None), (5, {"free_gb": 5.0}), (4.89, {"free_gb": 4.8}), (0, {"free_gb": 0.0})):
+            self.free(gb)
+            self.assertEqual(storage_warning(), expected)
+
+    def test_support_is_told_live_and_customers_are_not(self):
+        from .storage import check_storage
+        tokens = {u: start_session(u) for u in (self.staff, self.customer)}
+        check = sync_to_async(check_storage)
+
+        async def run():
+            self.free(20)
+            ws = {}
+            for u, token in tokens.items():
+                ws[u] = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+                await ws[u].connect()
+                await ws[u].send_json_to({"token": token})
+                while "ready" not in (ready := await ws[u].receive_json_from()):
+                    pass
+                self.assertEqual("storage" in ready, u == self.staff)
+            for u in (self.staff, self.customer): # both coming online
+                self.assertEqual((await ws[self.staff].receive_json_from())["presence"]["user_id"], u.pk)
+            await check()
+            self.assertTrue(await ws[self.staff].receive_nothing()) # plenty of space
+            for gb, expected in ((4, {"free_gb": 4.0}), (3, {"free_gb": 3.0}), (9, None)):
+                self.free(gb)
+                await check()
+                self.assertEqual(await ws[self.staff].receive_json_from(), {"storage": expected})
+            await check()
+            self.assertTrue(await ws[self.staff].receive_nothing()) # said once that all is well
+            self.assertTrue(await ws[self.customer].receive_nothing())
+            for socket in ws.values():
+                await socket.disconnect()
+        with override_settings(VAPID_PRIVATE_KEY="key"):
+            async_to_sync(run)()
+        self.push.assert_called_once() # not again for the second low reading
+        self.assertEqual(self.push.call_args.args[0], self.staff)
+
+    def test_heartbeats_check_only_every_few_minutes(self):
+        from .storage import check_due
+        self.assertEqual([check_due() for _ in range(3)], [True, False, False])

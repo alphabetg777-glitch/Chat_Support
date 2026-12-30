@@ -157,6 +157,8 @@ MEDIA_ROOT = BASE_DIR / "media"
 # Private Nginx location that sends chat files (see deploy/nginx.conf). Without
 # it Django sends them itself: fine for development, slow for a live server.
 MEDIA_ACCEL_PREFIX = os.environ.get("MEDIA_ACCEL_PREFIX", "")
+# Support is warned when the server has this much disk space left, or less.
+LOW_STORAGE_GB = float(os.environ.get("LOW_STORAGE_GB", "5"))
 # Let the daily cleanup remove chat files that no message uses. Until then it
 # only logs how many there are; review them first with `manage.py orphan_files`.
 REMOVE_ORPHAN_FILES = os.environ.get("REMOVE_ORPHAN_FILES", "False").lower() in ("1", "true", "yes")
@@ -234,7 +236,7 @@ VAPID_CLAIMS_SUB = os.environ.get("VAPID_CLAIMS_SUB", "mailto:admin@example.com"
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES" : ["chat.auth.SessionTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES" : ["rest_framework.permissions.IsAuthenticated"],
-    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min", "message": "40/min", "action": "120/min", "image": "10/min", "image_daily": "60/day",
+    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min", "message": "40/min", "action": "120/min", "search": "30/min", "image": "10/min", "image_daily": "60/day",
                                 "document": "5/min", "document_daily": "20/day", "voice": "10/min", "voice_daily": "60/day"},
     # Nginx adds the real client address last in X-Forwarded-For. Anything before
     # it was sent by the client and could be made up to dodge the limits.

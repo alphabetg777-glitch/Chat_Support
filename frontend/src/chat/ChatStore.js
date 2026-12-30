@@ -1,0 +1,342 @@
+import { api, upload } from "../api";
+import { createChatSocket } from "./chatSocket";
+import { compressImage } from "./compressImage";
+import { EMPTY_THREAD, PAGE_SIZE, mergeLatest, prependOlder, remove, upsert } from "./messageList";
+
+const SEND_TIMEOUT = 20_000;
+const UPLOAD_TIMEOUT = 5 * 60_000;
+const LOAD_TIMEOUT = 20_000;
+
+// crypto.randomUUID only exists on HTTPS and localhost, not on LAN demos.
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
+}
+
+// No status: never reached the server. 502-504: Nginx is up but the app is restarting.
+const isOffline = (e) => !e.status || (e.status >= 502 && e.status <= 504);
+
+// All live chat state for one signed-in user, kept outside React so socket
+// events and in-flight sends always work on current data.
+export class ChatStore {
+  state = {
+    chats: [],
+    threads: {},   // conversation id -> { items, hasMore, loaded, failed }
+    outbox: [],    // messages not confirmed by the server, oldest first
+    unread: {},
+    online: new Set(),
+    supportOnline: false,
+    status: "connecting",
+    activeId: null,
+    loadError: "",
+  };
+
+  #listeners = new Set();
+  #busy = new Set();         // conversations with a send in progress
+  #loadingOlder = new Set();
+  #deleted = new Set();      // so a slow fetch can't bring a deleted message back
+  #events = 0;               // counts live conversation updates...
+  #chatEvent = new Map();    // ...and remembers the last one per conversation
+  #viewing = null;
+  #listed = false;
+  #stopped = true;
+
+  constructor({ user, initialConversation, onError, onFavorite, onBadToken }) {
+    this.user = user;
+    this.initialConversation = initialConversation;
+    this.onError = onError;
+    this.onFavorite = onFavorite;
+    this.socket = user && createChatSocket({
+      url: `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/chat/`,
+      token: user.token,
+      getViewing: () => this.#viewing,
+      onReady: (data) => this.#ready(data),
+      onData: (data) => this.#receive(data),
+      onStatus: (status) => this.#set({ status }),
+      onBadToken,
+    });
+  }
+
+  subscribe = (listener) => {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  };
+
+  getState = () => this.state;
+
+  #set(patch) {
+    this.state = { ...this.state, ...patch };
+    this.#listeners.forEach((listener) => listener());
+  }
+
+  start() {
+    if (!this.user) return;
+    this.#stopped = false;
+    this.loadChats();
+    this.socket.start();
+  }
+
+  stop() {
+    this.#stopped = true;
+    this.socket?.stop();
+  }
+
+  /* ---- loading ---- */
+
+  async loadChats() {
+    const since = this.#events;
+    try {
+      const list = await this.#get("conversations/");
+      this.#mergeChats(list, since);
+    } catch (e) {
+      if (this.#listed) return; // still showing a usable list; the next reconnect retries
+      this.#set({ loadError: e.message });
+      this.onError(e.message);
+    }
+  }
+
+  #mergeChats(list, since) {
+    const known = new Map(this.state.chats.map((c) => [c.id, c]));
+    const changed = (c) => (this.#chatEvent.get(c.id) || 0) > since;
+    // Conversations updated live during the request are newer than the response.
+    const chats = [...this.state.chats.filter(changed), ...list.filter((c) => !changed(c))];
+
+    const unread = { ...this.state.unread };
+    if (this.#listed) {
+      for (const c of chats) {
+        const missed = c.last_id > (known.get(c.id)?.last_id || 0);
+        if (missed && c.last_from_admin !== this.user.is_admin && c.id !== this.#viewing) {
+          unread[c.id] = Math.max(unread[c.id] || 0, 1);
+        }
+      }
+    }
+    const first = !this.#listed;
+    this.#listed = true;
+    this.#set({ chats, unread, loadError: "" });
+
+    if (first && !this.state.activeId) {
+      if (chats.some((c) => c.id === this.initialConversation)) this.select(this.initialConversation);
+      else if (!this.user.is_admin && chats.length) this.select(chats[0].id);
+    }
+  }
+
+  async #loadThread(id) {
+    if (!this.state.threads[id]) this.#setThread(id, EMPTY_THREAD); // collects live messages meanwhile
+    const items = this.state.threads[id].items;
+    const knownMax = items.length ? items[items.length - 1].id : 0;
+    try {
+      const page = await this.#get(`conversations/${id}/messages/?limit=${PAGE_SIZE}`);
+      const merged = mergeLatest(this.state.threads[id], page, knownMax);
+      merged.items = merged.items.filter((m) => !this.#deleted.has(m.id));
+      this.#setThread(id, merged);
+      this.#confirm(new Set(page.map((m) => m.client_id)));
+    } catch (e) {
+      if (this.state.threads[id].loaded) return; // the cached copy is still on screen
+      this.#setThread(id, { ...this.state.threads[id], failed: true });
+      this.onError(e.message);
+    }
+  }
+
+  reload = () => {
+    const id = this.state.activeId;
+    this.#setThread(id, { ...this.state.threads[id], failed: false });
+    this.#loadThread(id);
+  };
+
+  loadOlder = async () => {
+    const id = this.state.activeId;
+    const thread = this.state.threads[id];
+    if (!thread?.hasMore || !thread.items.length || this.#loadingOlder.has(id)) return;
+    this.#loadingOlder.add(id);
+    const before = thread.items[0].id;
+    try {
+      const page = await this.#get(`conversations/${id}/messages/?limit=${PAGE_SIZE}&before=${before}`);
+      this.#setThread(id, prependOlder(this.state.threads[id], page, before));
+    } catch (e) {
+      this.onError(e.message);
+    } finally {
+      this.#loadingOlder.delete(id);
+    }
+  };
+
+  #get(path) {
+    return api(path, { token: this.user.token, timeout: LOAD_TIMEOUT });
+  }
+
+  #setThread(id, thread) {
+    this.#set({ threads: { ...this.state.threads, [id]: thread } });
+  }
+
+  /* ---- navigation ---- */
+
+  select = (id) => {
+    if (id === this.state.activeId) return;
+    this.#set({ activeId: id });
+    if (id) this.#loadThread(id); // a cached copy shows at once and is refreshed
+  };
+
+  // Which conversation is really on screen (null if none). Clears its unread
+  // count, and tells the server not to send push notifications for it.
+  setViewing(id) {
+    if (id === this.#viewing) return;
+    this.#viewing = id;
+    this.socket?.sendViewing();
+    if (id && this.state.unread[id]) this.#set({ unread: { ...this.state.unread, [id]: 0 } });
+  }
+
+  /* ---- live updates ---- */
+
+  #ready(data) {
+    this.#set({ online: new Set(data.online || []), supportOnline: !!data.support_online });
+    // We are in the live group now, so fetching here leaves no gap.
+    this.loadChats();
+    if (this.state.activeId) this.#loadThread(this.state.activeId);
+    this.#retryOffline();
+  }
+
+  #receive(data) {
+    if (data.presence) return this.#presence(data.presence);
+    if (data.favorite) return this.onFavorite(data.favorite);
+    if (data.message_deleted) this.#dropMessage(data.message_deleted.conversation, data.message_deleted.id);
+    if (!data.conversation) return;
+
+    const { conversation, message } = data;
+    this.#chatEvent.set(conversation.id, ++this.#events);
+    if (!message) {
+      this.#set({ chats: this.state.chats.map((c) => (c.id === conversation.id ? conversation : c)) });
+      return;
+    }
+    this.#set({ chats: [conversation, ...this.state.chats.filter((c) => c.id !== conversation.id)] });
+    this.#saved(message);
+    const mine = message.from_admin === this.user.is_admin;
+    if (!mine && message.conversation !== this.#viewing) {
+      const unread = this.state.unread;
+      this.#set({ unread: { ...unread, [message.conversation]: (unread[message.conversation] || 0) + 1 } });
+    }
+  }
+
+  #presence(p) {
+    if (p.support_online !== undefined) this.#set({ supportOnline: p.support_online });
+    if (p.user_id !== undefined && !p.is_admin) {
+      const online = new Set(this.state.online);
+      if (p.online) online.add(p.user_id);
+      else online.delete(p.user_id);
+      this.#set({ online });
+    }
+  }
+
+  // A message the server has stored, from the socket or from our own request.
+  #saved(message) {
+    const thread = this.state.threads[message.conversation];
+    if (thread && !this.#deleted.has(message.id)) this.#setThread(message.conversation, upsert(thread, message));
+    if (message.client_id) this.#confirm(new Set([message.client_id]));
+  }
+
+  #dropMessage(conversation, id) {
+    this.#deleted.add(id);
+    const thread = this.state.threads[conversation];
+    if (thread) this.#setThread(conversation, remove(thread, id));
+  }
+
+  /* ---- sending ---- */
+
+  // Shows the message at once; delivery happens in the background, in order.
+  send = (text, file) => {
+    const clientId = newId();
+    const conversation = this.state.activeId;
+    this.#set({ outbox: [...this.state.outbox, {
+      id: clientId, client_id: clientId, conversation, text, file,
+      image: file ? URL.createObjectURL(file) : null,
+      from_admin: this.user.is_admin, created: new Date().toISOString(),
+      pending: "sending", progress: null, offline: false,
+    }] });
+    this.#deliver(conversation);
+  };
+
+  retry = (clientId) => {
+    const entry = this.state.outbox.find((m) => m.client_id === clientId);
+    if (!entry) return;
+    this.#patchOutbox((m) => m.client_id === clientId, { pending: "sending", offline: false });
+    this.#deliver(entry.conversation);
+  };
+
+  discard = (clientId) => this.#confirm(new Set([clientId]));
+
+  #retryOffline() {
+    const waiting = new Set(this.state.outbox.filter((m) => m.offline).map((m) => m.conversation));
+    this.#patchOutbox((m) => m.offline, { pending: "sending", offline: false });
+    waiting.forEach((id) => this.#deliver(id));
+  }
+
+  async #deliver(conversation) {
+    if (this.#busy.has(conversation)) return;
+    this.#busy.add(conversation);
+    while (!this.#stopped) {
+      const next = this.state.outbox.find((m) => m.conversation === conversation && m.pending === "sending");
+      if (!next) break;
+      try {
+        this.#saved(await this.#post(next));
+      } catch (e) {
+        if (isOffline(e)) {
+          // Hold everything queued behind it too, so the order is kept.
+          this.#patchOutbox((m) => m.conversation === conversation && m.pending === "sending",
+            { pending: "failed", offline: true });
+        } else {
+          this.#patchOutbox((m) => m.client_id === next.client_id, { pending: "failed", offline: false });
+          this.onError(e.message);
+        }
+      }
+    }
+    this.#busy.delete(conversation);
+  }
+
+  // Safe to repeat: the server recognises client_id and returns the first copy.
+  async #post({ conversation, client_id, text, file }) {
+    const path = `conversations/${conversation}/messages/`;
+    const token = this.user.token;
+    if (!file) return api(path, { token, method: "POST", body: { text, client_id }, timeout: SEND_TIMEOUT });
+    const form = new FormData();
+    if (text) form.append("text", text);
+    form.append("client_id", client_id);
+    form.append("image", await compressImage(file));
+    return upload(path, {
+      token, form, timeout: UPLOAD_TIMEOUT,
+      onProgress: (progress) => this.#patchOutbox((m) => m.client_id === client_id, { progress }),
+    });
+  }
+
+  #patchOutbox(match, patch) {
+    this.#set({ outbox: this.state.outbox.map((m) => (match(m) ? { ...m, ...patch } : m)) });
+  }
+
+  // Remove entries from the outbox: they were stored, or the user discarded them.
+  #confirm(clientIds) {
+    const done = this.state.outbox.filter((m) => clientIds.has(m.client_id));
+    if (!done.length) return;
+    this.#set({ outbox: this.state.outbox.filter((m) => !clientIds.has(m.client_id)) });
+    done.forEach((m) => m.image && URL.revokeObjectURL(m.image));
+  }
+
+  /* ---- staff actions; errors are the caller's to show ---- */
+
+  async edit(id, text) {
+    this.#saved(await api(`messages/${id}/`, { token: this.user.token, method: "PATCH", body: { text } }));
+  }
+
+  async delete(id) {
+    const conversation = this.state.activeId;
+    await api(`messages/${id}/`, { token: this.user.token, method: "DELETE" });
+    this.#dropMessage(conversation, id);
+  }
+
+  async setOpen(id, isOpen) {
+    const conv = await api(`conversations/${id}/`, {
+      token: this.user.token, method: "PATCH", body: { is_open: isOpen },
+    });
+    this.#set({ chats: this.state.chats.map((c) => (c.id === conv.id ? conv : c)) });
+  }
+}

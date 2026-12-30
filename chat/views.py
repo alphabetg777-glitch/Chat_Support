@@ -1,19 +1,22 @@
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import secrets
-import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
-from django.db import transaction
-from django.db.models import Q
+from django.db import IntegrityError, connection, transaction
+from django.db.models import OuterRef, Q, Subquery
 from django.core.mail.backends.smtp import EmailBackend
 from django.core.validators import validate_email
 from django.shortcuts import get_object_or_404
@@ -43,6 +46,23 @@ class AuthThrottle(AnonRateThrottle):
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
+CLEANUP_INTERVAL = 24 * 60 * 60 # seconds
+MAX_PAGE_SIZE = 100
+
+# Slow side jobs (web push, cleanup) share two threads, so a burst of messages
+# can't swamp the server or hold up requests.
+_background = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-bg")
+
+
+def run_in_background(fn, *args):
+    def job():
+        try:
+            fn(*args)
+        except Exception:
+            logger.exception("Background job %s failed", fn.__name__)
+        finally:
+            connection.close() # these threads outlive requests; hand the connection back
+    _background.submit(job)
 
 
 def mail_connection():
@@ -106,6 +126,12 @@ def cleanup_old_messages():
     Message.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).delete()
 
 
+def schedule_cleanup():
+    """Run the retention cleanup in the background, at most once a day per process."""
+    if cache.add("chat-message-cleanup", 1, CLEANUP_INTERVAL):
+        run_in_background(cleanup_old_messages)
+
+
 def user_data(user):
     token, _ = Token.objects.get_or_create(user=user)
     return { "id" : user.pk, "token" : token.key, "username" : user.username,
@@ -115,25 +141,52 @@ def message_data(m):
     return { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
              "image" : m.image.url if m.image else None,
              "edited" : m.edited, "from_admin" : m.sender.is_staff,
-             "created" : m.created.isoformat() }
+             "created" : m.created.isoformat(),
+             "client_id" : str(m.client_id) if m.client_id else None }
 
-def conversation_data(c):
-    last = c.messages.last()
+def with_last_message(chats):
+    """Fetch each conversation's customer and newest message in the same query."""
+    newest = Message.objects.filter(conversation=OuterRef("pk")).order_by("-id")
+    return chats.select_related("customer").annotate(
+        last_id=Subquery(newest.values("id")[:1]),
+        last_text=Subquery(newest.values("text")[:1]),
+        last_from_admin=Subquery(newest.values("sender__is_staff")[:1]))
+
+def conversation_data(c, last=None):
+    """`last` is the newest message if the caller already has it; conversations
+    from with_last_message() carry it themselves."""
+    if last is None and hasattr(c, "last_id"):
+        last_id, text, from_admin = c.last_id, c.last_text, c.last_from_admin
+    else:
+        last = last or c.messages.select_related("sender").last()
+        last_id, text, from_admin = (last.id, last.text, last.sender.is_staff) if last else (None, "", None)
     return { "id" : c.id, "customer" : c.customer.username, "customer_id" : c.customer_id,
-             "is_open" : c.is_open, "last" : last.text if last else "" }
+             "is_open" : c.is_open, "last" : text or "",
+             "last_id" : last_id, "last_from_admin" : from_admin }
 
 def broadcast_data(chat, data):
     event = { "type" : "chat.update", "data" : data }
     layer = get_channel_layer()
-    for group in ("admins", f"user_{chat.customer_id}"):
-        async_to_sync(layer.group_send)(group, event)
+
+    async def send():
+        await asyncio.gather(*(layer.group_send(group, event)
+                               for group in ("admins", f"user_{chat.customer_id}")))
+    async_to_sync(send)()
 
 
-def broadcast(chat, message):
+def broadcast(chat, message, is_new=False):
     broadcast_data(chat, {
-        "conversation" : conversation_data(chat),
+        "conversation" : conversation_data(chat, message if is_new else None),
         "message" : message_data(message) if message else None,
     })
+
+
+def broadcast_safely(chat, message, is_new=False):
+    """The change is already saved, so a Redis outage must not fail the request."""
+    try:
+        broadcast(chat, message, is_new)
+    except Exception:
+        logger.exception("Failed to broadcast an update to conversation %s", chat.pk)
 
 
 def send_push(user, chat):
@@ -154,6 +207,7 @@ def send_push(user, chat):
                 data=payload,
                 vapid_private_key=settings.VAPID_PRIVATE_KEY,
                 vapid_claims={"sub": settings.VAPID_CLAIMS_SUB},
+                timeout=10,
             )
         except WebPushException as e:
             status = getattr(e.response, "status_code", None)
@@ -161,6 +215,8 @@ def send_push(user, chat):
                 sub.delete()  # expired/invalid — clean up
             else:
                 logger.warning("Web push to user %s failed: %s", user.pk, e)
+        except Exception as e: # timeout or connection error: still try the other devices
+            logger.warning("Web push to user %s failed: %s", user.pk, e)
 
 
 def notify_message(chat, message):
@@ -270,29 +326,59 @@ def login(request):
 
 @api_view(["GET"])
 def conversations(request):
-    cleanup_old_messages()
+    schedule_cleanup()
     if request.user.is_staff:
         chats = Conversation.objects.all()
     else:
         Conversation.objects.get_or_create(customer = request.user)
         chats = Conversation.objects.filter(customer = request.user)
-    return Response([conversation_data(c) for c in chats])
+    return Response([conversation_data(c) for c in with_last_message(chats)])
+
+
+def already_sent(sender, client_id, chat):
+    """Response for a retried send whose first attempt was saved, else None."""
+    message = Message.objects.select_related("sender").filter(sender=sender, client_id=client_id).first()
+    if not message:
+        return None
+    if message.conversation_id != chat.pk:
+        return Response({ "error" : "That client_id was already used." }, status=409)
+    return Response(message_data(message))
 
 
 @api_view(["GET", "POST"])
 def messages(request, pk):
     # Admin can open any chat, customers only their own
-    chats = Conversation.objects.all()
+    chats = Conversation.objects.select_related("customer")
     if not request.user.is_staff:
         chats = chats.filter(customer = request.user)
     chat = get_object_or_404(chats, pk=pk)
 
     if request.method == "GET":
-        visible = chat.messages.exclude(hidden_for=request.user)
+        visible = chat.messages.select_related("sender").exclude(hidden_for=request.user)
+        # ?limit=50 returns the newest 50; add &before=<id> for the page above.
+        # Without a limit the full history is returned.
+        try:
+            limit = int(request.query_params["limit"]) if "limit" in request.query_params else None
+            before = int(request.query_params["before"]) if "before" in request.query_params else None
+        except ValueError:
+            return Response({ "error" : "limit and before must be numbers." }, status=400)
+        if before is not None:
+            visible = visible.filter(id__lt=before)
+        if limit is not None:
+            limit = min(max(limit, 1), MAX_PAGE_SIZE)
+            visible = reversed(visible.order_by("-id")[:limit])
         return Response([message_data(m) for m in visible])
 
     text = str(request.data.get("text", "")).strip()
     image = request.FILES.get("image")
+    client_id = request.data.get("client_id") or None
+    if client_id:
+        try:
+            client_id = uuid.UUID(str(client_id))
+        except ValueError:
+            return Response({ "error" : "Invalid client_id." }, status=400)
+        if (sent := already_sent(request.user, client_id, chat)):
+            return sent
     if len(text) > 2000:
         return Response({ "error" : "A  message can have up to 2000 characters." }, status=400)
     if not text and not image:
@@ -302,34 +388,46 @@ def messages(request, pk):
             return Response({ "error" : "Images can be up to 20 MB." }, status=400)
         if image.content_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
             return Response({ "error" : "Only JPEG, PNG, GIF and WebP images are allowed." }, status=400)
-    message = Message.objects.create(conversation=chat, sender=request.user, text=text,
-                                     image=image if image else "")
+    message = Message(conversation=chat, sender=request.user, text=text,
+                      image=image if image else "", client_id=client_id)
+    changed = ["updated"]
     chat.updated = timezone.now()
     if not request.user.is_staff:
         chat.is_open = True
-    chat.save()
+        changed.append("is_open")
     try:
-        broadcast(chat, message)
-    except Exception:
-        logger.exception("Failed to broadcast message %s", message.pk)
-    threading.Thread(target=notify_message, args=(chat, message), daemon=True).start()
+        with transaction.atomic():
+            message.save()
+            chat.save(update_fields=changed)
+    except IntegrityError:
+        # The same send arrived twice at once and the other copy won.
+        if message.image:
+            message.image.delete(save=False)
+        sent = already_sent(request.user, client_id, chat) if client_id else None
+        if not sent:
+            raise
+        return sent
+    broadcast_safely(chat, message, is_new=True)
+    if settings.VAPID_PRIVATE_KEY:
+        run_in_background(notify_message, chat, message)
     return Response(message_data(message), status=201)
 
 
 @api_view(["PATCH"])
 @permission_classes([IsAdminUser])
 def conversation_detail(request, pk):
-    chat = get_object_or_404(Conversation, pk=pk)
+    chat = get_object_or_404(Conversation.objects.select_related("customer"), pk=pk)
     chat.is_open = bool(request.data.get("is_open", chat.is_open))
     chat.save(update_fields=["is_open"])
-    broadcast(chat, None)
+    broadcast_safely(chat, None)
     return Response(conversation_data(chat))
 
 
 @api_view(["PATCH", "DELETE"])
 @permission_classes([IsAdminUser])
 def edit_message(request, pk):
-    message = get_object_or_404(Message, pk=pk)
+    message = get_object_or_404(
+        Message.objects.select_related("sender", "conversation__customer"), pk=pk)
     if request.method == "DELETE":
         if not request.user.is_superuser:
             # Staff "delete for me" — hidden only for that staff member.
@@ -355,7 +453,7 @@ def edit_message(request, pk):
     message.text = text
     message.edited = True
     message.save(update_fields=["text", "edited"])
-    broadcast(message.conversation, message)
+    broadcast_safely(message.conversation, message)
     return Response(message_data(message))
 
 

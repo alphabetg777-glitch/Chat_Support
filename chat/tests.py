@@ -1,12 +1,16 @@
+import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.utils import timezone
 
+from .consumers import VIEWING, ChatConsumer
 from .models import EmailOTP
 from .views import send_otp
-from django.test import TestCase
+from asgiref.sync import async_to_sync
+from channels.testing import WebsocketCommunicator
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
@@ -103,6 +107,15 @@ class MessageApiTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(Message.objects.get().text, "hello")
         broadcast.assert_called_once()
+
+    @patch("chat.views.broadcast", side_effect=RuntimeError("Redis unavailable"))
+    def test_edit_and_close_survive_unavailable_broadcast(self, broadcast):
+        from .models import Conversation, Message
+        chat = Conversation.objects.create(customer=self.customer)
+        message = Message.objects.create(conversation=chat, sender=self.customer, text="old")
+        self.client.force_authenticate(User.objects.create_user("staff", password="pw", is_staff=True))
+        self.assertEqual(self.client.patch(f"/api/messages/{message.pk}/", {"text": "new"}, format="json").status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/conversations/{chat.pk}/", {"is_open": False}, format="json").status_code, 200)
 
     def test_only_superuser_can_delete_message(self):
         from .models import Conversation, Message
@@ -202,3 +215,130 @@ class FavoritePrivacyTests(TestCase):
         response = self.client.get("/admin/auth/user/")
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, self.other.email)
+
+
+class ChatSpeedTests(TestCase):
+    """Query counts must not grow with data; retries and paging must be exact."""
+
+    def setUp(self):
+        from .models import Conversation, Message
+        # Background jobs run on other threads, outside the test transaction.
+        patcher = patch("chat.views.run_in_background")
+        self.background = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.staff = User.objects.create_user("staff", password="pw", is_staff=True)
+        self.chats = []
+        for i in range(5):
+            customer = User.objects.create_user(f"cust{i}", password="pw")
+            chat = Conversation.objects.create(customer=customer)
+            Message.objects.bulk_create([
+                Message(conversation=chat, sender=self.staff if n % 2 else customer, text=f"m{n}")
+                for n in range(30)])
+            self.chats.append(chat)
+        self.chat = self.chats[0]
+        self.url = f"/api/conversations/{self.chat.pk}/messages/"
+        self.client = APIClient()
+        self.client.force_authenticate(self.staff)
+
+    def test_conversation_list_is_one_query(self):
+        with self.assertNumQueries(1):
+            data = self.client.get("/api/conversations/").data
+        self.assertEqual(len(data), 5)
+        self.assertEqual(data[0]["last"], "m29")
+        self.assertTrue(data[0]["last_from_admin"])
+        self.assertIsNotNone(data[0]["last_id"])
+
+    def test_opening_a_chat_is_two_queries(self):
+        with self.assertNumQueries(2):
+            data = self.client.get(self.url).data
+        self.assertEqual([m["text"] for m in data], [f"m{n}" for n in range(30)])
+
+    def test_sending_is_a_few_queries(self):
+        with self.assertNumQueries(6): # chat, retry check, savepoint, insert, update, release
+            self.client.post(self.url, {"text": "hi", "client_id": str(uuid.uuid4())}, format="json")
+
+    def test_paging_walks_back_in_order(self):
+        newest = self.client.get(self.url + "?limit=20").data
+        older = self.client.get(self.url + f"?limit=20&before={newest[0]['id']}").data
+        self.assertEqual([m["text"] for m in older + newest], [f"m{n}" for n in range(30)])
+        self.assertEqual(self.client.get(self.url + "?limit=x").status_code, 400)
+
+    def test_paging_respects_hidden_and_ownership(self):
+        hidden = self.chat.messages.last()
+        hidden.hidden_for.add(self.staff)
+        page = self.client.get(self.url + "?limit=5").data
+        self.assertEqual([m["text"] for m in page], ["m24", "m25", "m26", "m27", "m28"])
+        self.client.force_authenticate(self.chats[1].customer)
+        self.assertEqual(self.client.get(self.url + "?limit=5").status_code, 404)
+
+    @patch("chat.views.broadcast")
+    def test_retry_creates_and_broadcasts_once(self, broadcast):
+        body = {"text": "once", "client_id": str(uuid.uuid4())}
+        first = self.client.post(self.url, body, format="json")
+        again = self.client.post(self.url, body, format="json")
+        self.assertEqual((first.status_code, again.status_code), (201, 200))
+        self.assertEqual(first.data, again.data)
+        self.assertEqual(first.data["client_id"], body["client_id"])
+        self.assertEqual(self.chat.messages.filter(text="once").count(), 1)
+        broadcast.assert_called_once()
+
+    @patch("chat.views.broadcast")
+    def test_simultaneous_duplicate_returns_the_winner(self, broadcast):
+        from . import views
+        body = {"text": "race", "client_id": str(uuid.uuid4())}
+        self.client.post(self.url, body, format="json")
+        real, calls = views.already_sent, []
+
+        def misses_first(*args):
+            calls.append(args)
+            return None if len(calls) == 1 else real(*args)
+        with patch("chat.views.already_sent", side_effect=misses_first):
+            response = self.client.post(self.url, body, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.chat.messages.filter(text="race").count(), 1)
+        broadcast.assert_called_once()
+
+    def test_client_id_is_validated_and_scoped(self):
+        self.assertEqual(self.client.post(self.url, {"text": "x", "client_id": "nope"}, format="json").status_code, 400)
+        body = {"text": "x", "client_id": str(uuid.uuid4())}
+        self.client.post(self.url, body, format="json")
+        other = f"/api/conversations/{self.chats[1].pk}/messages/"
+        self.assertEqual(self.client.post(other, body, format="json").status_code, 409)
+        # another user may use the same id
+        self.client.force_authenticate(self.chat.customer)
+        self.assertEqual(self.client.post(self.url, body, format="json").status_code, 201)
+
+    def test_cleanup_is_scheduled_once_a_day(self):
+        from django.core.cache import cache
+        from .views import cleanup_old_messages
+        cache.clear()
+        self.client.get("/api/conversations/")
+        self.client.get("/api/conversations/")
+        self.background.assert_called_once_with(cleanup_old_messages)
+
+
+@override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
+class SocketTests(TransactionTestCase):
+    def test_bad_token_is_rejected(self):
+        async def run():
+            ws = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+            await ws.connect()
+            await ws.send_json_to({"token": "wrong"})
+            return await ws.receive_output()
+        self.assertEqual(async_to_sync(run)()["code"], 4001)
+
+    def test_ping_answers_without_touching_viewing(self):
+        user = User.objects.create_user("c", password="pw")
+        token = Token.objects.create(user=user).key
+
+        async def run():
+            ws = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+            await ws.connect()
+            await ws.send_json_to({"token": token})
+            self.assertTrue((await ws.receive_json_from())["ready"])
+            await ws.send_json_to({"viewing": 7})
+            await ws.send_json_to({"ping": 1})
+            self.assertEqual(await ws.receive_json_from(), {"pong": 1})
+            self.assertEqual(VIEWING.get(user.pk), 7)
+            await ws.disconnect()
+        async_to_sync(run)()

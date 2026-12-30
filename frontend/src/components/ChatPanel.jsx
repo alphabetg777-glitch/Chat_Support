@@ -1,9 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Avatar from "./Avatar";
-import { useToast } from "./Toast";
-
-const MAX_IMAGE_SIZE = 20 * 1024 * 1024;
-const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+import Composer from "./Composer";
 
 function dayLabel(iso) {
   const d = new Date(iso);
@@ -20,65 +17,84 @@ function timeLabel(iso) {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-export default function ChatPanel({ user, conversation, messages, onSend, onEdit, onDelete, onBack, onToggleOpen, online, onClose }) {
-  const [draft, setDraft] = useState("");
+const NEAR = 80; // px from an edge that counts as being there
+
+// Follow new messages while the reader is at the bottom; otherwise keep what
+// they are reading in place, including when older messages load above it.
+function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
+  const boxRef = useRef(null);
+  const seen = useRef({});
+  const follow = useRef(true);
+  const [atBottom, setAtBottom] = useState(true);
+
+  function toBottom() {
+    const box = boxRef.current;
+    follow.current = true;
+    setAtBottom(true);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const prev = seen.current;
+    const last = messages[messages.length - 1];
+    const now = {
+      conversationId,
+      first: messages.length ? keyOf(messages[0]) : null,
+      last: last ? keyOf(last) : null,
+      height: box.scrollHeight,
+    };
+    seen.current = now;
+    const switched = prev.conversationId !== conversationId;
+    const sentByMe = last && now.last !== prev.last && isOwn(last);
+    if (switched || sentByMe) follow.current = true;
+    if (follow.current) box.scrollTop = box.scrollHeight;
+    else if (now.first !== prev.first && now.last === prev.last) box.scrollTop += now.height - prev.height;
+  });
+
+  // Opening the widget, the phone keyboard and window resizes change the height.
+  useEffect(() => {
+    const box = boxRef.current;
+    const observer = new ResizeObserver(() => {
+      if (follow.current) box.scrollTop = box.scrollHeight;
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+
+  function onScroll() {
+    const box = boxRef.current;
+    if (!box.clientHeight) return; // hidden
+    follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < NEAR;
+    setAtBottom(follow.current);
+    if (box.scrollTop < NEAR && !follow.current) onLoadOlder();
+  }
+
+  function onImageLoad() {
+    if (follow.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
+  }
+
+  return { boxRef, atBottom, toBottom, onScroll, onImageLoad };
+}
+
+// Stays the same when a message being sent becomes a saved one.
+const keyOf = (m) => m.client_id || m.id;
+
+function pendingLabel(m) {
+  if (m.pending === "failed") return m.offline ? "Waiting for connection" : "Not sent";
+  return m.progress === null || m.progress === 100 ? "Sending…" : `Sending ${m.progress}%`;
+}
+
+export default function ChatPanel({
+  user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
+  onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
+}) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
-  const [image, setImage] = useState(null);
   const [lightbox, setLightbox] = useState(null);
-  const [sending, setSending] = useState(false);
-  const bottomRef = useRef(null);
-  const boxRef = useRef(null);
-  const fileRef = useRef(null);
-  const toast = useToast();
-
-  useEffect(() => {
-    const container = bottomRef.current?.parentElement;
-    if (container) container.scrollTop = container.scrollHeight;
-  }, [messages]);
-
-  async function submit(e) {
-    e?.preventDefault();
-    const text = draft.trim();
-    if ((!text && !image) || sending) return;
-    setSending(true);
-    try {
-      if (await onSend(text, image)) {
-        setDraft("");
-        setImage(null);
-        if (boxRef.current) boxRef.current.style.height = "auto";
-      }
-    } finally {
-      setSending(false);
-    }
-  }
-
-  function pick(e) {
-    const f = e.target.files?.[0];
-    e.target.value = "";
-    if (!f) return;
-    if (!IMAGE_TYPES.has(f.type)) {
-      toast("Only JPEG, PNG, GIF and WebP images are allowed.", "error");
-      return;
-    }
-    if (f.size > MAX_IMAGE_SIZE) {
-      toast("Images can be up to 20 MB.", "error");
-      return;
-    }
-    setImage(f);
-  }
-
-  function composerKey(e) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      submit();
-    }
-  }
-
-  function grow(e) {
-    e.target.style.height = "auto";
-    e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
-  }
+  const [drafts] = useState(() => new Map()); // unsent text per conversation
+  const { boxRef, atBottom, toBottom, onScroll, onImageLoad } =
+    useChatScroll(conversation.id, messages, (m) => m.from_admin === user.is_admin, onLoadOlder);
 
   function startEdit(m) {
     setEditingId(m.id);
@@ -97,18 +113,18 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
   messages.forEach((m) => {
     const day = dayLabel(m.created);
     if (day !== lastDay) {
-      blocks.push({ type: "day", key: `day-${m.created}`, label: day });
+      blocks.push({ type: "day", key: `day-${keyOf(m)}`, label: day });
       lastDay = day;
       group = null;
     }
     if (!group || group.from_admin !== m.from_admin) {
-      group = { type: "group", key: `g-${m.id}`, from_admin: m.from_admin, msgs: [] };
+      group = { type: "group", key: `g-${keyOf(m)}`, from_admin: m.from_admin, msgs: [] };
       blocks.push(group);
     }
     group.msgs.push(m);
   });
 
-  const talkingTo = user.is_admin ? conversation?.customer : "Support team";
+  const talkingTo = user.is_admin ? conversation.customer : "Support team";
 
   return (
     <section className="chat-main">
@@ -118,21 +134,29 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
         <div className="who">
           <strong>{talkingTo}</strong>
           <small>
-            {online ? "Online" : "Offline"}
+            {reconnecting ? "Reconnecting…" : online ? "Online" : "Offline"}
             {" · "}
-            {conversation?.is_open ? "Conversation open" : "Conversation closed"}
+            {conversation.is_open ? "Conversation open" : "Conversation closed"}
           </small>
         </div>
         {onClose && <button className="icon-btn" onClick={onClose} aria-label="Minimize support chat">×</button>}
         {onToggleOpen && (
           <button className="btn btn-outline btn-sm" onClick={onToggleOpen}>
-            {conversation?.is_open ? "Close chat" : "Reopen chat"}
+            {conversation.is_open ? "Close chat" : "Reopen chat"}
           </button>
         )}
       </div>
 
-      <div className="messages">
-        {messages.length === 0 && (
+      <div className="messages" ref={boxRef} onScroll={onScroll}>
+        {hasMore && <button className="btn btn-ghost btn-sm load-older" onClick={onLoadOlder}>Load older messages</button>}
+        {!loaded && messages.length === 0 && (
+          <div className="empty" role="status">
+            {failed
+              ? <><span>Couldn't load messages.</span><button className="btn btn-outline btn-sm" onClick={onReload}>Retry</button></>
+              : <span>Loading messages…</span>}
+          </div>
+        )}
+        {loaded && messages.length === 0 && (
           <div className="empty">
             <span className="glyph">💬</span>
             <strong>No messages yet</strong>
@@ -145,12 +169,12 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
           ) : (
             <div key={b.key} className={b.from_admin === user.is_admin ? "msg-group own" : "msg-group"}>
               {b.msgs.map((m, i) => (
-                <div key={m.id} className={b.from_admin === user.is_admin ? "msg-row own" : "msg-row"}>
+                <div key={keyOf(m)} className={b.from_admin === user.is_admin ? "msg-row own" : "msg-row"}>
                   {b.from_admin !== user.is_admin &&
                     (i === b.msgs.length - 1
                       ? <Avatar name={talkingTo || "?"} size={26} />
                       : <span className="avatar-gap" />)}
-                  <p className={`msg${m.image && !m.text ? " img-only" : ""}`}>
+                  <p className={`msg${m.image && !m.text ? " img-only" : ""}${m.pending ? ` ${m.pending}` : ""}`}>
                     {editingId === m.id ? (
                       <span className="msg-edit-box">
                         <textarea
@@ -177,17 +201,24 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
                             src={m.image}
                             alt="attachment"
                             loading="lazy"
+                            onLoad={onImageLoad}
                             onClick={() => setLightbox(m.image)}
                           />
                         )}
                         {m.text}
                         <span className="meta">
-                          {timeLabel(m.created)}
+                          {m.pending ? pendingLabel(m) : timeLabel(m.created)}
+                          {m.pending === "failed" && (
+                            <>
+                              <button className="msg-retry" onClick={() => onRetry(m.client_id)}>Retry</button>
+                              <button className="msg-retry" onClick={() => onDiscard(m.client_id)}>Discard</button>
+                            </>
+                          )}
                           {m.edited && <span>· edited</span>}
-                          {user.is_admin && m.text && (
+                          {!m.pending && user.is_admin && m.text && (
                             <button className="msg-edit" onClick={() => startEdit(m)}>edit</button>
                           )}
-                          {user.is_admin && onDelete && (
+                          {!m.pending && user.is_admin && onDelete && (
                             <button className="msg-delete" onClick={() => onDelete(m.id)}>delete</button>
                           )}
                         </span>
@@ -199,32 +230,10 @@ export default function ChatPanel({ user, conversation, messages, onSend, onEdit
             </div>
           )
         )}
-        <div ref={bottomRef} />
+        {!atBottom && <button className="btn btn-outline btn-sm to-latest" onClick={toBottom}>↓ Latest messages</button>}
       </div>
 
-      {image && (
-        <div className="attach-preview">
-          <img src={URL.createObjectURL(image)} alt="to send" />
-          <span>{image.name}</span>
-          <button className="icon-btn" onClick={() => setImage(null)} aria-label="Remove" disabled={sending}>✕</button>
-        </div>
-      )}
-
-      <form className="composer" onSubmit={submit}>
-        <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden onChange={pick} />
-        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach image" disabled={sending}>🖼️</button>
-        <textarea
-          ref={boxRef}
-          rows={1}
-          value={draft}
-          onChange={(e) => { setDraft(e.target.value); grow(e); }}
-          onKeyDown={composerKey}
-          placeholder="Type a message…"
-          maxLength={2000}
-        />
-        {draft.length > 1800 && <span className="count">{2000 - draft.length}</span>}
-        <button className="send" disabled={sending || (!draft.trim() && !image)} aria-label="Send">➤</button>
-      </form>
+      <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend} />
 
       {lightbox && (
         <div className="lightbox" onClick={() => setLightbox(null)}>

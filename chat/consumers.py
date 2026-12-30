@@ -24,8 +24,13 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         if not isinstance(content, dict):
             return
         if self.group:
-            # Post-auth messages: {"viewing": <conv_id|null>} tells the push
-            # logic which conversation this user is actively reading.
+            # Post-auth messages: {"ping": 1} is a client heartbeat, and
+            # {"viewing": <conv_id|null>} tells the push logic which
+            # conversation this user is actively reading.
+            if "ping" in content:
+                await self.send_json({"pong": 1})
+            if "viewing" not in content:
+                return
             viewing = content.get("viewing")
             if viewing is None:
                 VIEWING.pop(self.user.id, None)
@@ -84,7 +89,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         }})
 
     async def _notify_customers_support(self, online):
-        for uid in ONLINE:
+        for uid in list(ONLINE): # copied: others may connect while we await
             await self.channel_layer.group_send(f"user_{uid}", { "type" : "chat.update", "data" : {
                 "presence" : { "support_online" : online },
             }})

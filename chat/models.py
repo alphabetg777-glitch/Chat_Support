@@ -20,9 +20,14 @@ class Message(models.Model):
     hidden_for = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True,
                                         related_name="hidden_messages")
     created = models.DateTimeField(auto_now_add=True, db_index=True)
-    
+    # Chosen by the sending client, so a retried send never creates a duplicate.
+    client_id = models.UUIDField(null=True, blank=True, editable=False)
+
     class Meta:
         ordering = ["id"]
+        indexes = [models.Index(fields=["conversation", "-id"], name="message_conv_latest")]
+        constraints = [models.UniqueConstraint(fields=["sender", "client_id"],
+                                               name="unique_message_client_id")]
 
 
 class CompanyConfig(models.Model):

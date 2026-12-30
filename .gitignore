@@ -21,3 +21,6 @@ frontend/dist/
 
 # Local-only docs
 SERVER.md
+
+# Claude local knowledge base
+CLAUDE.local.md

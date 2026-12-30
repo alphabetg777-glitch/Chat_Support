@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "./api";
+import { ChatStore } from "./chat/ChatStore";
+import { EMPTY_THREAD, visibleMessages } from "./chat/messageList";
 import { useToast } from "./components/Toast";
 import Avatar from "./components/Avatar";
 import ConversationList from "./components/ConversationList";
@@ -11,29 +13,36 @@ import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./p
 
 export default function Dashboard({ user, company, logo, onLogout, onShowAuth }) {
   const [tab, setTab] = useState("chat");
-  const [chatOpen, setChatOpen] = useState(false);
+  // Set when the app was opened from a notification (/?conv=<id>).
+  const [wantedConversation] = useState(() => Number(new URLSearchParams(location.search).get("conv")) || null);
+  const [chatOpen, setChatOpen] = useState(!!wantedConversation && !!user && !user.is_admin);
   const [pageVisible, setPageVisible] = useState(!document.hidden);
-  const [chatError, setChatError] = useState("");
-  const [loadAttempt, setLoadAttempt] = useState(0);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
   const [favoritePending, setFavoritePending] = useState(new Set());
   const launcherRef = useRef(null);
   const widgetRef = useRef(null);
-  const viewingRef = useRef(null);
-  const [chats, setChats] = useState([]);
-  const [activeId, setActiveId] = useState(null);
-  const [messages, setMessages] = useState([]);
-  const [unread, setUnread] = useState({});
-  const [online, setOnline] = useState(new Set());
-  const [supportOnline, setSupportOnline] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
   const [promoDismissed, setPromoDismissed] = useState(() => sessionStorage.getItem("promo-dismissed") === "1");
-  const activeRef = useRef(null);
-  const wsRef = useRef(null);
   const toast = useToast();
+  // This component is remounted for each user (see App), so one store is enough.
+  const [store] = useState(() => new ChatStore({
+    user,
+    initialConversation: wantedConversation,
+    onError: (message) => toast(message, "error"),
+    onFavorite: updateFavorite,
+    onBadToken: () => {
+      toast("Your session has ended. Please sign in again.", "error");
+      onLogout();
+      onShowAuth("login");
+    },
+  }));
+  const { chats, threads, outbox, unread, online, supportOnline, status, activeId, loadError } =
+    useSyncExternalStore(store.subscribe, store.getState);
+  const thread = threads[activeId] || EMPTY_THREAD;
+  const messages = useMemo(() => visibleMessages(thread, outbox, activeId), [thread, outbox, activeId]);
 
 const GAMES = [
   { key: "juwa", name: "Juwa", url: "https://dl.juwa777.com/", tagline: "Mobile game portal", initials: "J", image: "https://back.checkmysweep.com/storage/uploads/games/b457d0c5c7ee97d7d26a7ccd5bb2a8bf.jpg", trending: true },
@@ -51,24 +60,20 @@ const GAMES = [
   const viewingId = pageVisible && (user?.is_admin ? tab === "chat" : chatOpen) ? activeId : null;
 
   useEffect(() => {
-    activeRef.current = activeId;
-    viewingRef.current = viewingId;
-  }, [activeId, viewingId]);
+    store.start();
+    return () => store.stop();
+  }, [store]);
+
+  useEffect(() => store.setViewing(viewingId), [store, viewingId]);
 
   useEffect(() => {
-    const update = () => {
-      setPageVisible(!document.hidden);
-      if (!document.hidden && (user?.is_admin ? tab === "chat" : chatOpen) && activeId) {
-        setUnread((u) => ({ ...u, [activeId]: 0 }));
-      }
-    };
+    const update = () => setPageVisible(!document.hidden);
     document.addEventListener("visibilitychange", update);
     return () => document.removeEventListener("visibilitychange", update);
-  }, [activeId, chatOpen, tab, user?.is_admin]);
+  }, []);
 
   function openChat() {
     setChatOpen(true);
-    if (activeId) setUnread((u) => ({ ...u, [activeId]: 0 }));
   }
 
   function closeChat() {
@@ -119,30 +124,6 @@ const GAMES = [
       .catch((e) => toast(e.message, "error"));
   }, [user, toast]);
 
-  function select(id) {
-    setUnread((u) => ({ ...u, [id]: 0 }));
-    if (id !== activeRef.current) {
-      setMessages([]);
-      setActiveId(id);
-    }
-  }
-
-  useEffect(() => {
-    if (!user) return;
-    api("conversations/", { token: user.token })
-      .then((list) => {
-        setChatError("");
-        setChats(list);
-        const want = Number(new URLSearchParams(location.search).get("conv"));
-        if (want && list.some((c) => c.id === want)) {
-          select(want);
-          if (!user.is_admin) setChatOpen(true);
-        } else if (!user.is_admin && list.length) select(list[0].id);
-      })
-      .catch((e) => { setChatError(e.message); toast(e.message, "error"); });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, loadAttempt]);
-
   useEffect(() => {
     if (user && pushSupported) getPushState().then(setPushState).catch(() => {});
   }, [user]);
@@ -156,126 +137,9 @@ const GAMES = [
     return () => window.removeEventListener("beforeinstallprompt", onPrompt);
   }, []);
 
-  // Tell the server which conversation we're reading → suppresses push for it.
-  useEffect(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ viewing: viewingId }));
-    }
-  }, [viewingId]);
-
-  useEffect(() => {
-    if (!user || !activeId) return;
-    let cancelled = false;
-    api(`conversations/${activeId}/messages/`, { token: user.token })
-      .then((list) => !cancelled && setMessages(list))
-      .catch((e) => toast(e.message, "error"));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, user]);
-
-  useEffect(() => {
-    if (!user) return;
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws/chat/`);
-    wsRef.current = ws;
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ token: user.token }));
-      ws.send(JSON.stringify({ viewing: viewingRef.current }));
-    };
-    ws.onmessage = (ev) => {
-      const data = JSON.parse(ev.data);
-      if (data.ready) {
-        setOnline(new Set(data.online || []));
-        setSupportOnline(!!data.support_online);
-        return;
-      }
-      if (data.presence) {
-        const p = data.presence;
-        if (p.support_online !== undefined) setSupportOnline(p.support_online);
-        if (p.user_id !== undefined && !p.is_admin) {
-          setOnline((prev) => {
-            const next = new Set(prev);
-            p.online ? next.add(p.user_id) : next.delete(p.user_id);
-            return next;
-          });
-        }
-        return;
-      }
-      if (data.favorite) {
-        updateFavorite(data.favorite);
-        return;
-      }
-      if (data.message_deleted) {
-        setMessages((prev) => prev.filter((m) => m.id !== data.message_deleted.id));
-      }
-      if (!data.conversation) return;
-      if (!data.message) { // status-only update (open/close)
-        setChats((prev) => prev.map((c) => (c.id === data.conversation.id ? data.conversation : c)));
-        return;
-      }
-      setChats((prev) => [
-        data.conversation,
-        ...prev.filter((c) => c.id !== data.conversation.id),
-      ]);
-      const mine = data.message.from_admin === user.is_admin;
-      if (data.message.conversation === activeRef.current) {
-        setMessages((prev) => {
-          const i = prev.findIndex((m) => m.id === data.message.id);
-          if (i === -1) return [...prev, data.message];
-          const next = [...prev];
-          next[i] = data.message;
-          return next;
-        });
-      }
-      if (!mine && data.message.conversation !== viewingRef.current) {
-        setUnread((u) => ({
-          ...u,
-          [data.message.conversation]: (u[data.message.conversation] || 0) + 1,
-        }));
-      }
-    };
-    return () => {
-      wsRef.current = null;
-      ws.close();
-    };
-  }, [user]);
-
-  async function send(text, file) {
-    try {
-      let m;
-      if (file) {
-        const fd = new FormData();
-        if (text) fd.append("text", text);
-        fd.append("image", file);
-        const res = await fetch(`/api/conversations/${activeId}/messages/`, {
-          method: "POST",
-          headers: { Authorization: `Token ${user.token}` },
-          body: fd,
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || "Upload failed.");
-        m = data;
-      } else {
-        m = await api(`conversations/${activeId}/messages/`, {
-          token: user.token,
-          method: "POST",
-          body: { text },
-        });
-      }
-      setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
-      return m;
-    } catch (e) {
-      toast(e.message, "error");
-      return null;
-    }
-  }
-
   async function editMessage(id, text) {
     try {
-      await api(`messages/${id}/`, { token: user.token, method: "PATCH", body: { text } });
+      await store.edit(id, text);
       toast("Message updated.");
     } catch (e) {
       toast(e.message, "error");
@@ -284,8 +148,7 @@ const GAMES = [
 
   async function deleteMessage(id) {
     try {
-      await api(`messages/${id}/`, { token: user.token, method: "DELETE" });
-      setMessages((prev) => prev.filter((m) => m.id !== id));
+      await store.delete(id);
       toast("Message deleted.");
     } catch (e) {
       toast(e.message, "error");
@@ -295,12 +158,7 @@ const GAMES = [
   async function toggleOpen() {
     if (!active) return;
     try {
-      const conv = await api(`conversations/${active.id}/`, {
-        token: user.token,
-        method: "PATCH",
-        body: { is_open: !active.is_open },
-      });
-      setChats((prev) => prev.map((c) => (c.id === conv.id ? conv : c)));
+      await store.setOpen(active.id, !active.is_open);
     } catch (e) {
       toast(e.message, "error");
     }
@@ -328,6 +186,19 @@ const GAMES = [
       }
     }
   }
+
+  const chatProps = {
+    messages,
+    loaded: thread.loaded,
+    failed: thread.failed,
+    hasMore: thread.hasMore,
+    reconnecting: status === "reconnecting",
+    onSend: store.send,
+    onRetry: store.retry,
+    onDiscard: store.discard,
+    onLoadOlder: store.loadOlder,
+    onReload: store.reload,
+  };
 
   const trendingGames = GAMES.filter((g) => g.trending);
   const otherGames = GAMES.filter((g) => !g.trending);
@@ -369,7 +240,7 @@ const GAMES = [
         </div>
         {user?.is_admin && (
           <nav className="tabs">
-            <button className={tab === "chat" ? "active" : ""} onClick={() => { setTab("chat"); if (activeId) setUnread((u) => ({ ...u, [activeId]: 0 })); }}>Chats</button>
+            <button className={tab === "chat" ? "active" : ""} onClick={() => setTab("chat")}>Chats</button>
             <button className={tab === "users" ? "active" : ""} onClick={() => setTab("users")}>Users</button>
           </nav>
         )}
@@ -409,17 +280,16 @@ const GAMES = [
       {user?.is_admin && tab === "chat" && (
         <div className={activeId ? "chat mobile-open" : "chat"}>
           {user?.is_admin ? (
-            <ConversationList chats={chats} activeId={activeId} unread={unread} online={online} onSelect={select} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />
+            <ConversationList chats={chats} activeId={activeId} unread={unread} online={online} onSelect={store.select} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />
           ) : null}
           {active ? (
             <ChatPanel
               user={user}
               conversation={active}
-              messages={messages}
-              onSend={send}
+              {...chatProps}
               onEdit={editMessage}
               onDelete={setDeleteMessageId}
-              onBack={user?.is_admin ? () => setActiveId(null) : null}
+              onBack={user?.is_admin ? () => store.select(null) : null}
               onToggleOpen={user?.is_admin ? toggleOpen : null}
               online={user?.is_admin ? online.has(active.customer_id) : supportOnline}
             />
@@ -438,12 +308,12 @@ const GAMES = [
       {user && !user.is_admin && (
         <section className="support-widget" id="support-chat" hidden={!chatOpen} ref={widgetRef} tabIndex={-1} aria-label="Chat with support" onKeyDown={(e) => { if (e.key === "Escape") closeChat(); }}>
           {active ? (
-            <ChatPanel user={user} conversation={active} messages={messages} onSend={send} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
+            <ChatPanel user={user} conversation={active} {...chatProps} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
           ) : (
             <div className="widget-loading">
               <button className="icon-btn widget-close" onClick={closeChat} aria-label="Close support chat">×</button>
-              <p role="status">{chatError || "Connecting to support…"}</p>
-              {chatError && <button className="btn btn-outline" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>}
+              <p role="status">{loadError || "Connecting to support…"}</p>
+              {loadError && <button className="btn btn-outline" onClick={() => store.loadChats()}>Retry</button>}
             </div>
           )}
         </section>

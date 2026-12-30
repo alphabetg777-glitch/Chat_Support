@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { ChatStore } from "./chat/ChatStore";
 import { EMPTY_THREAD, visibleMessages } from "./chat/messageList";
+import { allowSounds, playSound } from "./chat/sounds";
+import { usePreferences } from "./preferences";
 
 const NO_PINS = [];
 import { useToast } from "./components/Toast";
@@ -10,6 +12,7 @@ import ConversationList from "./components/ConversationList";
 import ChatPanel from "./components/ChatPanel";
 import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
+import Preferences from "./components/Preferences";
 import PromoPopup from "./components/PromoPopup";
 import SavedMessages from "./components/SavedMessages";
 import SearchMessages from "./components/SearchMessages";
@@ -32,13 +35,19 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   const [pushState, setPushState] = useState("off");
   const [installPrompt, setInstallPrompt] = useState(null);
   const [promoDismissed, setPromoDismissed] = useState(() => sessionStorage.getItem("promo-dismissed") === "1");
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
   const toast = useToast();
+  const [preferences, changePreference] = usePreferences(user, useCallback((message) => toast(message, "error"), [toast]));
+  const soundRef = useRef(preferences.sound); // for the store, which outlives renders
+  useEffect(() => { soundRef.current = preferences.sound; }, [preferences.sound]);
+  useEffect(() => (preferences.sound === "off" ? undefined : allowSounds()), [preferences.sound]);
   // This component is remounted for each user (see App), so one store is enough.
   const [store] = useState(() => new ChatStore({
     user,
     initialConversation: wantedConversation,
     onError: (message) => toast(message, "error"),
     onFavorite: updateFavorite,
+    onUnseenMessage: () => playSound(soundRef.current),
     onBadToken: () => {
       toast("Your session has ended. Please sign in again.", "error");
       onLogout();
@@ -303,6 +312,7 @@ const GAMES = [
             <button className="btn btn-outline btn-sm" onClick={() => setSearching({ conversation: null })} aria-label="Search all messages" title="Search all messages">🔍</button>
           )}
           <button className="btn btn-outline btn-sm" onClick={() => setSavedOpen(true)} aria-label="Saved messages" title="Saved messages">🔖</button>
+          <button className="btn btn-outline btn-sm" onClick={() => setPreferencesOpen(true)} aria-label="Appearance and sound" title="Appearance and sound">🎨</button>
           <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
         </div>
       </header>
@@ -393,6 +403,10 @@ const GAMES = [
       {savedOpen && (
         <SavedMessages user={user} load={store.loadSaved} onOpen={openMessage} onClose={() => setSavedOpen(false)}
           onUnsave={(id) => attempt(() => store.save(id, false))} />
+      )}
+
+      {preferencesOpen && (
+        <Preferences preferences={preferences} onChange={changePreference} onClose={() => setPreferencesOpen(false)} />
       )}
 
       {searching && (

@@ -73,6 +73,16 @@ class CustomerPresence(models.Model):
     last_seen = models.DateTimeField()
 
 
+class UserPreference(models.Model):
+    """Choices must match preferences.js. New ones may be added there and here."""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="preference")
+    wallpaper = models.CharField(max_length=10, default="plain",
+                                 choices=[(v, v) for v in ("plain", "dots", "lines", "glow")])
+    accent = models.CharField(max_length=10, default="gold",
+                              choices=[(v, v) for v in ("gold", "emerald", "sky", "rose")])
+    sound = models.CharField(max_length=10, default="off", choices=[(v, v) for v in ("off", "soft", "ding")])
+
+
 class CompanyConfig(models.Model):
     """Singleton row — company name and logo shown across the UI, editable via the admin."""
     company_name = models.CharField(max_length=120, default="Alphabet-777")

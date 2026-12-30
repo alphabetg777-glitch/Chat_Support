@@ -19,7 +19,7 @@ from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path
 
-from chat import files, message_actions, search, views
+from chat import files, message_actions, preferences, search, views
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -37,6 +37,7 @@ urlpatterns = [
     path("api/messages/<int:pk>/saved/", message_actions.save),
     path("api/conversations/<int:pk>/pinned/", message_actions.pinned),
     path("api/conversations/<int:pk>/media/", search.media),
+    path("api/preferences/", preferences.preferences),
     path("api/search/", search.search),
     path("api/saved/", message_actions.saved),
     path("api/files/<int:expires>/<str:signature>/<path:name>", files.chat_file),

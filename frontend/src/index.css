@@ -22,6 +22,28 @@
   --shadow-lg: 0 16px 60px rgb(0 0 0 / 0.55);
 }
 
+/* Each accent keeps dark text on it, and itself on the dark page, above 4.5:1 */
+[data-accent="emerald"] {
+  --accent: #6fd6a3;
+  --accent-hover: #98e6c0;
+  --accent-soft: #14291f;
+  --accent-border: #2c6349;
+}
+
+[data-accent="sky"] {
+  --accent: #7cc4f5;
+  --accent-hover: #a8d9fa;
+  --accent-soft: #15252f;
+  --accent-border: #2f5873;
+}
+
+[data-accent="rose"] {
+  --accent: #f5a3b8;
+  --accent-hover: #fac3d0;
+  --accent-soft: #2e1b21;
+  --accent-border: #743f4d;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -928,6 +950,91 @@ textarea {
   gap: 2px;
 }
 
+/* Chat backgrounds: faint, so text on them stays readable */
+[data-wallpaper="dots"] .messages {
+  background-image: radial-gradient(#ffffff17 1.2px, transparent 1.6px);
+  background-size: 18px 18px;
+}
+
+[data-wallpaper="lines"] .messages {
+  background-image: repeating-linear-gradient(135deg, #ffffff0b 0 1px, transparent 1px 14px);
+}
+
+[data-wallpaper="glow"] .messages {
+  background-image: linear-gradient(160deg, var(--accent-soft), transparent 60%);
+}
+
+.preferences {
+  overflow-y: auto;
+}
+
+.preferences fieldset {
+  margin: 0 0 16px;
+  padding: 0;
+  border: none;
+}
+
+.preferences legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 600;
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.choice:has(:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.choice input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.swatch {
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background-color: var(--surface);
+}
+
+/* Stronger than in the chat, or they can't be told apart at this size */
+.swatch-dots {
+  background-image: radial-gradient(#ffffff80 1.2px, transparent 1.6px);
+  background-size: 7px 7px;
+}
+
+.swatch-lines {
+  background-image: repeating-linear-gradient(135deg, #ffffff66 0 1px, transparent 1px 5px);
+}
+
+.swatch-glow {
+  background-image: linear-gradient(160deg, var(--accent-border), transparent 75%);
+}
+
+.swatch-gold { background-color: #e6c36a; }
+.swatch-emerald { background-color: #6fd6a3; }
+.swatch-sky { background-color: #7cc4f5; }
+.swatch-rose { background-color: #f5a3b8; }
+
 .day-sep {
   display: flex;
   align-items: center;
@@ -991,6 +1098,11 @@ textarea {
   margin-top: 4px;
   font-size: 11px;
   opacity: 0.65;
+}
+
+/* Dark on a light bubble needs more strength to stay readable */
+.msg-row.own .msg .meta {
+  opacity: 0.82;
 }
 
 .msg-actions {
@@ -1896,7 +2008,7 @@ textarea {
   padding: 8px 16px;
   border: 1px solid var(--accent-border);
   border-radius: 999px;
-  background: linear-gradient(120deg, #f0d68c, #caa34c);
+  background: linear-gradient(120deg, var(--accent-hover), var(--accent));
   color: #17140c;
   font-weight: 700;
   box-shadow: 0 4px 28px #b08b3026;
@@ -2142,5 +2254,21 @@ textarea {
 
   .customer-home {
     padding: 30px 12px;
+  }
+}
+
+/* The narrowest phones: tighter buttons, and a second row if they still don't fit */
+@media (max-width: 400px) {
+  .dash-header {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .dash-actions {
+    gap: 4px;
+  }
+
+  .dash-actions .btn {
+    padding: 5px 7px;
   }
 }

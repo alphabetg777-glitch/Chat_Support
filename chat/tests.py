@@ -1242,3 +1242,30 @@ class StorageWarningTests(TransactionTestCase):
     def test_heartbeats_check_only_every_few_minutes(self):
         from .storage import check_due
         self.assertEqual([check_due() for _ in range(3)], [True, False, False])
+
+
+class PreferenceTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.user, self.other = User.objects.create_user("customer"), User.objects.create_user("staff", is_staff=True)
+        self.client = APIClient()
+
+    def call(self, user, method, data=None):
+        self.client.force_authenticate(user)
+        return getattr(self.client, method)("/api/preferences/", data, format="json" if method == "patch" else None)
+
+    def test_defaults_changes_and_privacy(self):
+        defaults = {"wallpaper": "plain", "accent": "gold", "sound": "off"}
+        self.assertEqual(self.call(self.user, "get").data, defaults)
+        self.assertEqual(self.call(self.user, "patch", {"accent": "sky"}).data, {**defaults, "accent": "sky"})
+        self.assertEqual(self.call(self.user, "patch", {"sound": "ding", "wallpaper": "dots"}).data,
+                         {"wallpaper": "dots", "accent": "sky", "sound": "ding"})
+        self.assertEqual(self.call(self.user, "get").data["accent"], "sky")
+        self.assertEqual(self.call(self.other, "get").data, defaults)
+        self.assertIn(APIClient().get("/api/preferences/").status_code, (401, 403))
+
+    def test_unknown_settings_are_refused(self):
+        for data in ({}, [], "gold", {"accent": "red;}"}, {"accent": None}, {"accent": ["gold"]}, {"accent": True}, {"sound": "Off"},
+                     {"user": self.other.pk}, {"user_id": self.other.pk}, {"id": 1}, {"accent": "sky", "extra": "x"}):
+            self.assertEqual(self.call(self.user, "patch", data).status_code, 400, data)
+        self.assertEqual(self.call(self.user, "get").data["accent"], "gold")

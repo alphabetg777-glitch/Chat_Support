@@ -68,11 +68,12 @@ export class ChatStore {
   #listed = false;
   #stopped = true;
 
-  constructor({ user, initialConversation, onError, onFavorite, onBadToken }) {
+  constructor({ user, initialConversation, onError, onFavorite, onBadToken, onUnseenMessage }) {
     this.user = user;
     this.initialConversation = initialConversation;
     this.onError = onError;
     this.onFavorite = onFavorite;
+    this.onUnseenMessage = onUnseenMessage; // one arrived in a chat that isn't on screen
     this.socket = user && createChatSocket({
       url: `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/chat/`,
       token: user.token,
@@ -398,6 +399,7 @@ export class ChatStore {
     if (!mine && message.conversation !== this.#viewing) {
       const unread = this.state.unread;
       this.#set({ unread: { ...unread, [message.conversation]: (unread[message.conversation] || 0) + 1 } });
+      this.onUnseenMessage();
     }
   }
 

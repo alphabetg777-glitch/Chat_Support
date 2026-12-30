@@ -29,7 +29,7 @@ export default function ConversationList({ chats, activeId, unread, online, onSe
                   <strong><span className={online?.has(c.customer_id) ? "dot on" : "dot"} title={online?.has(c.customer_id) ? "Online" : "Offline"} />{c.customer}</strong>
                   <span className={`badge ${c.is_open ? "badge-open" : "badge-closed"}`}>{c.is_open ? "open" : "closed"}</span>
                 </span>
-                <span className="preview">{c.last || "No messages yet"}</span>
+                <span className="preview">{c.last || (c.last_id ? "📷 Photo" : "No messages yet")}</span>
               </span>
               {unread[c.id] > 0 && <span className="unread">{unread[c.id]}</span>}
             </button>

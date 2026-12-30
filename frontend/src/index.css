@@ -382,6 +382,10 @@ textarea {
   border-right: 1px solid var(--accent-border);
 }
 
+.auth-brand-center {
+  margin: auto 0;
+}
+
 .auth-brand-head {
   display: flex;
   flex-direction: column;
@@ -392,8 +396,8 @@ textarea {
 }
 
 .auth-logo {
-  width: clamp(120px, 14vw, 168px);
-  height: clamp(120px, 14vw, 168px);
+  width: clamp(240px, 28vw, 336px);
+  height: clamp(240px, 28vw, 336px);
   border-radius: 50%;
   border: 2px solid var(--accent-border);
   object-fit: cover;
@@ -420,7 +424,7 @@ textarea {
 }
 
 .brand-foot {
-  margin: auto 0 0;
+  margin: 0;
   padding-top: 24px;
   font-size: 13px;
   color: var(--text-3);

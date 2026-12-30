@@ -107,7 +107,12 @@ export function createChatSocket({ url, token, getViewing, onReady, onData, onSt
     start,
     stop,
     sendViewing() {
-      if (ready) ws.send(JSON.stringify({ viewing: getViewing() }));
+      this.send({ viewing: getViewing() });
+    },
+    // Returns false if we are not connected.
+    send(data) {
+      if (ready) ws.send(JSON.stringify(data));
+      return ready;
     },
   };
 }

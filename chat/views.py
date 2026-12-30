@@ -16,7 +16,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.db import IntegrityError, connection, transaction
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.core.mail.backends.smtp import EmailBackend
 from django.core.validators import validate_email
 from django.shortcuts import get_object_or_404
@@ -47,6 +47,7 @@ OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
 CLEANUP_INTERVAL = 24 * 60 * 60 # seconds
 MAX_PAGE_SIZE = 100
+QUOTE_LENGTH = 120
 
 # Slow side jobs (web push, cleanup) share two threads, so a burst of messages
 # can't swamp the server or hold up requests.
@@ -136,12 +137,33 @@ def user_data(user):
     return { "id" : user.pk, "token" : start_session(user), "username" : user.username,
              "is_admin" : user.is_staff, "is_superuser" : user.is_superuser }
 
-def message_data(m):
-    return { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
+def message_data(m, viewer=None):
+    """With a viewer: everything they may see. Without: what is safe to broadcast
+    to both sides, so no receipts, and quotes by id only (an agent may have
+    removed the quoted message from their view)."""
+    data = { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
              "image" : m.image.url if m.image else None,
              "edited" : m.edited, "from_admin" : m.sender.is_staff,
              "created" : m.created.isoformat(),
-             "client_id" : str(m.client_id) if m.client_id else None }
+             "client_id" : str(m.client_id) if m.client_id else None,
+             "reply" : None }
+    if m.is_reply:
+        data["reply"] = quote_data(m, viewer) if viewer else { "id" : m.reply_to_id }
+    if viewer and viewer.is_staff and m.sender.is_staff:
+        data["delivered_at"] = m.delivered_at.isoformat() if m.delivered_at else None
+        data["seen_at"] = m.seen_at.isoformat() if m.seen_at else None
+    return data
+
+def quote_data(m, viewer):
+    """The quoted message; id is None if it was deleted or the viewer removed it."""
+    quoted = m.reply_to
+    if not quoted:
+        return { "id" : None }
+    hidden = m.quote_hidden if hasattr(m, "quote_hidden") else quoted.hidden_for.filter(pk=viewer.pk).exists()
+    if hidden:
+        return { "id" : None }
+    return { "id" : quoted.id, "text" : quoted.text[:QUOTE_LENGTH],
+             "has_image" : bool(quoted.image), "from_admin" : quoted.sender.is_staff }
 
 def with_last_message(chats):
     """Fetch each conversation's customer and newest message in the same query."""
@@ -397,12 +419,13 @@ def image_extension(upload):
 
 def already_sent(sender, client_id, chat):
     """Response for a retried send whose first attempt was saved, else None."""
-    message = Message.objects.select_related("sender").filter(sender=sender, client_id=client_id).first()
+    message = Message.objects.select_related("sender", "reply_to__sender").filter(
+        sender=sender, client_id=client_id).first()
     if not message:
         return None
     if message.conversation_id != chat.pk:
         return Response({ "error" : "That client_id was already used." }, status=409)
-    return Response(message_data(message))
+    return Response(message_data(message, sender))
 
 
 @api_view(["GET", "POST"])
@@ -415,7 +438,9 @@ def messages(request, pk):
     chat = get_object_or_404(chats, pk=pk)
 
     if request.method == "GET":
-        visible = chat.messages.select_related("sender").exclude(hidden_for=request.user)
+        hidden = Message.hidden_for.through.objects.filter(user=request.user, message=OuterRef("reply_to"))
+        visible = (chat.messages.select_related("sender", "reply_to__sender")
+                   .exclude(hidden_for=request.user).annotate(quote_hidden=Exists(hidden)))
         # ?limit=50 returns the newest 50; add &before=<id> for the page above.
         # Without a limit the full history is returned.
         try:
@@ -428,7 +453,7 @@ def messages(request, pk):
         if limit is not None:
             limit = min(max(limit, 1), MAX_PAGE_SIZE)
             visible = reversed(visible.order_by("-id")[:limit])
-        return Response([message_data(m) for m in visible])
+        return Response([message_data(m, request.user) for m in visible])
 
     text = str(request.data.get("text", "")).strip()
     image = request.FILES.get("image")
@@ -444,6 +469,14 @@ def messages(request, pk):
         return Response({ "error" : "A  message can have up to 2000 characters." }, status=400)
     if not text and not image:
         return Response({ "error" : "Send a message or attach an image." }, status=400)
+    quoted = None
+    if request.data.get("reply_to"):
+        reply_to = str(request.data["reply_to"])
+        if reply_to.isascii() and reply_to.isdigit() and len(reply_to) < 19:
+            quoted = (chat.messages.select_related("sender").exclude(hidden_for=request.user)
+                      .filter(pk=int(reply_to)).first())
+        if not quoted:
+            return Response({ "error" : "The message you're replying to is no longer available." }, status=400)
     if image:
         if image.size > 20 * 1024 * 1024:
             return Response({ "error" : "Images can be up to 20 MB." }, status=400)
@@ -453,7 +486,8 @@ def messages(request, pk):
         # Never keep the uploaded name: its extension decides how browsers treat the file.
         image.name = f"{uuid.uuid4().hex}.{extension}"
     message = Message(conversation=chat, sender=request.user, text=text,
-                      image=image if image else "", client_id=client_id)
+                      image=image if image else "", client_id=client_id,
+                      reply_to=quoted, is_reply=bool(quoted))
     changed = ["updated"]
     chat.updated = timezone.now()
     if not request.user.is_staff:
@@ -474,7 +508,7 @@ def messages(request, pk):
     broadcast_safely(chat, message, is_new=True)
     if settings.VAPID_PRIVATE_KEY:
         run_in_background(notify_message, chat, message)
-    return Response(message_data(message), status=201)
+    return Response(message_data(message, request.user), status=201)
 
 
 @api_view(["PATCH"])
@@ -491,7 +525,7 @@ def conversation_detail(request, pk):
 @permission_classes([IsAdminUser])
 def edit_message(request, pk):
     message = get_object_or_404(
-        Message.objects.select_related("sender", "conversation__customer"), pk=pk)
+        Message.objects.select_related("sender", "reply_to__sender", "conversation__customer"), pk=pk)
     if request.method == "DELETE":
         if not request.user.is_superuser:
             # Staff "delete for me" — hidden only for that staff member.
@@ -518,7 +552,7 @@ def edit_message(request, pk):
     message.edited = True
     message.save(update_fields=["text", "edited"])
     broadcast_safely(message.conversation, message)
-    return Response(message_data(message))
+    return Response(message_data(message, request.user))
 
 
 def admin_user_data(u):

@@ -22,6 +22,12 @@ class Message(models.Model):
     created = models.DateTimeField(auto_now_add=True, db_index=True)
     # Chosen by the sending client, so a retried send never creates a duplicate.
     client_id = models.UUIDField(null=True, blank=True, editable=False)
+    # When the customer got and saw a message from support. Never set on customers'
+    # messages: customers must not learn whether support has read them.
+    delivered_at = models.DateTimeField(null=True, blank=True, editable=False)
+    seen_at = models.DateTimeField(null=True, blank=True, editable=False)
+    reply_to = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="replies")
+    is_reply = models.BooleanField(default=False) # still true after the original is deleted
 
     class Meta:
         ordering = ["id"]

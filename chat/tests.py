@@ -13,7 +13,7 @@ from .auth import MAX_LOGIN_FAILURES, start_session
 from .consumers import VIEWING, ChatConsumer
 from .models import EmailOTP
 from .views import send_otp
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
 from django.test import TestCase, TransactionTestCase, override_settings
@@ -507,3 +507,174 @@ class LogoutSocketTests(TransactionTestCase):
             await get_channel_layer().group_send(f"session_{session_id}", {"type": "session.end"})
             return await ws.receive_output()
         self.assertEqual(async_to_sync(run)()["code"], 4001)
+
+
+class ReplyTests(TestCase):
+    def setUp(self):
+        from .models import Conversation, Message
+        for target in ("chat.views.run_in_background", "chat.views.broadcast_data"):
+            patcher = patch(target)
+            self.sent = patcher.start()
+            self.addCleanup(patcher.stop)
+        self.customer = User.objects.create_user("customer")
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.root = User.objects.create_superuser("root")
+        self.chat = Conversation.objects.create(customer=self.customer)
+        self.original = Message.objects.create(conversation=self.chat, sender=self.customer, text="x" * 500)
+        other = Conversation.objects.create(customer=User.objects.create_user("other"))
+        self.foreign = Message.objects.create(conversation=other, sender=other.customer, text="private")
+        self.url = f"/api/conversations/{self.chat.pk}/messages/"
+        self.client = APIClient()
+
+    def reply(self, user, reply_to, **extra):
+        self.client.force_authenticate(user)
+        return self.client.post(self.url, {"text": "answer", "reply_to": reply_to, **extra}, format="json")
+
+    def last(self, user):
+        self.client.force_authenticate(user)
+        return self.client.get(self.url).data[-1]
+
+    def test_reply_shows_a_short_quote_and_broadcasts_only_its_id(self):
+        response = self.reply(self.staff, self.original.pk)
+        self.assertEqual(response.status_code, 201)
+        quote = {"id": self.original.pk, "text": "x" * 120, "has_image": False, "from_admin": False}
+        self.assertEqual(response.data["reply"], quote)
+        self.assertEqual(self.last(self.customer)["reply"], quote)
+        self.assertEqual(self.sent.call_args.args[1]["message"]["reply"], {"id": self.original.pk})
+
+    def test_replies_do_not_add_queries(self):
+        for _ in range(5):
+            self.reply(self.staff, self.original.pk)
+        with self.assertNumQueries(2):
+            self.client.get(self.url)
+
+    def test_cannot_quote_other_chats_or_nonsense(self):
+        for bad in (self.foreign.pk, 999999, "abc", "-1", "9" * 40, "²", {"a": 1}):
+            with self.subTest(bad):
+                self.assertEqual(self.reply(self.customer, bad).status_code, 400)
+
+    def test_deleted_original_is_marked(self):
+        self.reply(self.staff, self.original.pk)
+        self.client.force_authenticate(self.root)
+        self.client.delete(f"/api/messages/{self.original.pk}/")
+        self.assertEqual(self.last(self.customer)["reply"], {"id": None})
+
+    def test_original_removed_by_an_agent_is_not_quoted_to_them(self):
+        self.reply(self.customer, self.original.pk)
+        self.client.force_authenticate(self.staff)
+        self.client.delete(f"/api/messages/{self.original.pk}/")
+        self.assertEqual(self.last(self.staff)["reply"], {"id": None})
+        self.assertEqual(self.last(self.root)["reply"]["id"], self.original.pk)
+        self.assertEqual(self.reply(self.staff, self.original.pk).status_code, 400)
+        reply = self.chat.messages.last()
+        edited = self.client.patch(f"/api/messages/{reply.pk}/", {"text": "edited"}, format="json")
+        self.assertEqual(edited.data["reply"], {"id": None})
+
+    def test_retry_creates_one_reply(self):
+        body = {"client_id": str(uuid.uuid4())}
+        first, again = (self.reply(self.customer, self.original.pk, **body) for _ in range(2))
+        self.assertEqual((first.status_code, again.status_code), (201, 200))
+        self.assertEqual(first.data, again.data)
+        self.assertEqual(self.original.replies.count(), 1)
+
+    def test_customers_are_never_sent_receipts(self):
+        from .models import Message
+        Message.objects.create(conversation=self.chat, sender=self.staff, text="hi",
+                               delivered_at=timezone.now(), seen_at=timezone.now())
+        self.assertIsNotNone(self.last(self.staff)["seen_at"])
+        for message in (self.last(self.customer), self.reply(self.customer, self.original.pk).data,
+                        self.sent.call_args.args[1]["message"]):
+            self.assertNotIn("seen_at", message)
+            self.assertNotIn("delivered_at", message)
+
+
+@override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
+class LiveEventTests(TransactionTestCase):
+    def setUp(self):
+        from .models import Conversation, Message
+        self.customer, self.other = User.objects.create_user("customer"), User.objects.create_user("other")
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.chat = Conversation.objects.create(customer=self.customer)
+        self.other_chat = Conversation.objects.create(customer=self.other)
+        self.mine = Message.objects.create(conversation=self.chat, sender=self.customer, text="q")
+        self.first = Message.objects.create(conversation=self.chat, sender=self.staff, text="a1")
+        self.second = Message.objects.create(conversation=self.chat, sender=self.staff, text="a2")
+        self.tokens = {u: start_session(u) for u in (self.customer, self.other, self.staff)}
+
+    def live(self, scenario):
+        """Run scenario(connections) with everyone signed in."""
+        async def run():
+            sockets = {}
+            for user, token in self.tokens.items():
+                ws = sockets[user] = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+                await ws.connect()
+                await ws.send_json_to({"token": token})
+            for ws in sockets.values():
+                while not (await ws.receive_json_from()).get("ready"):
+                    pass
+            for ws in sockets.values(): # leftover presence updates
+                while not await ws.receive_nothing(0.05):
+                    await ws.receive_json_from()
+            await scenario(sockets)
+            for ws in sockets.values():
+                await ws.disconnect()
+        async_to_sync(run)()
+
+    def states(self):
+        return [(bool(m.delivered_at), bool(m.seen_at)) for m in self.chat.messages.all()]
+
+    def test_customer_receipts_reach_only_support(self):
+        async def scenario(ws):
+            await ws[self.customer].send_json_to({"delivered": {"conversation": self.chat.pk, "up_to": self.first.pk}})
+            event = (await ws[self.staff].receive_json_from())["receipt"]
+            self.assertEqual((event["kind"], event["up_to"]), ("delivered", self.first.pk))
+            self.assertEqual(await sync_to_async(self.states)(), [(False, False), (True, False), (False, False)])
+            seen = {"seen": {"conversation": self.chat.pk, "up_to": self.second.pk}}
+            await ws[self.customer].send_json_to(seen)
+            self.assertEqual((await ws[self.staff].receive_json_from())["receipt"]["kind"], "seen")
+            await ws[self.customer].send_json_to(seen) # nothing new: no second broadcast
+            for socket in ws.values():
+                self.assertTrue(await socket.receive_nothing(0.2))
+        self.live(scenario)
+        self.assertEqual(self.states(), [(False, False), (True, True), (True, True)])
+
+    def test_nobody_else_can_mark_and_bad_events_are_ignored(self):
+        async def scenario(ws):
+            event = {"conversation": self.chat.pk, "up_to": self.second.pk}
+            for user in (self.staff, self.other):
+                await ws[user].send_json_to({"seen": event})
+                await ws[user].send_json_to({"delivered": event})
+            for bad in (None, [], 5, {}, {"conversation": True, "up_to": True}, {"conversation": self.chat.pk, "up_to": 2 ** 70},
+                        {"conversation": self.chat.pk, "up_to": "9"}, {"conversation": {}, "up_to": -1}):
+                await ws[self.customer].send_json_to({"seen": bad, "delivered": bad})
+            for bad in (None, [], 5, {}, {"conversation": True}, {"conversation": 2 ** 70}, {"conversation": 999999, "on": True}):
+                await ws[self.customer].send_json_to({"typing": bad})
+            await ws[self.customer].send_json_to({"ping": 1}) # still alive
+            self.assertEqual(await ws[self.customer].receive_json_from(), {"pong": 1})
+            for socket in ws.values():
+                self.assertTrue(await socket.receive_nothing(0.2))
+        self.live(scenario)
+        self.assertEqual(self.states(), [(False, False)] * 3)
+
+    def test_typing_goes_only_to_the_other_side(self):
+        async def scenario(ws):
+            typing = {"typing": {"conversation": self.chat.pk, "on": True}}
+            await ws[self.customer].send_json_to(typing)
+            self.assertEqual(await ws[self.staff].receive_json_from(), typing)
+            await ws[self.staff].send_json_to(typing)
+            self.assertEqual(await ws[self.customer].receive_json_from(), typing) # no agent name
+            await ws[self.other].send_json_to(typing)
+            for socket in ws.values():
+                self.assertTrue(await socket.receive_nothing(0.2))
+        self.live(scenario)
+
+    def test_typing_floods_are_cut_off(self):
+        async def scenario(ws):
+            for _ in range(50):
+                await ws[self.customer].send_json_to({"typing": {"conversation": self.chat.pk, "on": True}})
+            received = 0
+            while not await ws[self.staff].receive_nothing(0.2):
+                await ws[self.staff].receive_json_from()
+                received += 1
+            self.assertEqual(received, 20)
+        self.live(scenario)

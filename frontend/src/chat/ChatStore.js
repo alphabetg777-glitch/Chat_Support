@@ -1,11 +1,14 @@
 import { api, upload } from "../api";
 import { createChatSocket } from "./chatSocket";
 import { compressImage } from "./compressImage";
-import { EMPTY_THREAD, PAGE_SIZE, mergeLatest, prependOlder, remove, upsert } from "./messageList";
+import { EMPTY_THREAD, PAGE_SIZE, applyReceipt, isBareReply, mergeLatest, prependOlder, quoteFrom, remove, upsert } from "./messageList";
 
 const SEND_TIMEOUT = 20_000;
 const UPLOAD_TIMEOUT = 5 * 60_000;
 const LOAD_TIMEOUT = 20_000;
+const TYPING_REPEAT = 2_500;  // how often we say we are still typing
+const TYPING_EXPIRES = 5_000; // when we stop believing the other side is
+const RECEIPT_DELAY = 300;    // so a burst of messages sends one receipt
 
 // crypto.randomUUID only exists on HTTPS and localhost, not on LAN demos.
 function newId() {
@@ -30,6 +33,7 @@ export class ChatStore {
     unread: {},
     online: new Set(),
     supportOnline: false,
+    typing: {},    // conversation id -> true while the other side types
     status: "connecting",
     activeId: null,
     loadError: "",
@@ -42,6 +46,11 @@ export class ChatStore {
   #events = 0;               // counts live conversation updates...
   #chatEvent = new Map();    // ...and remembers the last one per conversation
   #viewing = null;
+  #atBottom = true;          // the newest message is in view
+  #receipts = { delivered: 0, seen: 0 }; // newest ids reported on this connection
+  #receiptTimer;
+  #typingTimers = new Map();
+  #typingSent = { conversation: null, at: 0 };
   #listed = false;
   #stopped = true;
 
@@ -56,7 +65,7 @@ export class ChatStore {
       getViewing: () => this.#viewing,
       onReady: (data) => this.#ready(data),
       onData: (data) => this.#receive(data),
-      onStatus: (status) => this.#set({ status }),
+      onStatus: (status) => this.#set(status === "online" ? { status } : { status, typing: {} }),
       onBadToken,
     });
   }
@@ -83,6 +92,8 @@ export class ChatStore {
   stop() {
     this.#stopped = true;
     this.socket?.stop();
+    clearTimeout(this.#receiptTimer);
+    this.#receiptTimer = undefined;
   }
 
   /* ---- loading ---- */
@@ -169,6 +180,7 @@ export class ChatStore {
 
   #setThread(id, thread) {
     this.#set({ threads: { ...this.state.threads, [id]: thread } });
+    this.#queueReceipt();
   }
 
   /* ---- navigation ---- */
@@ -186,12 +198,72 @@ export class ChatStore {
     this.#viewing = id;
     this.socket?.sendViewing();
     if (id && this.state.unread[id]) this.#set({ unread: { ...this.state.unread, [id]: 0 } });
+    this.#queueReceipt();
+  }
+
+  setAtBottom = (atBottom) => {
+    this.#atBottom = atBottom;
+    this.#queueReceipt();
+  };
+
+  /* ---- receipts: customers report what they got and saw; support never does ---- */
+
+  #queueReceipt() {
+    if (!this.user || this.user.is_admin || this.#stopped || this.#receiptTimer) return;
+    this.#receiptTimer = setTimeout(() => {
+      this.#receiptTimer = undefined;
+      this.#sendReceipt();
+    }, RECEIPT_DELAY);
+  }
+
+  #sendReceipt() {
+    const conversation = this.state.activeId;
+    const newest = this.state.threads[conversation]?.items.findLast((m) => m.from_admin)?.id;
+    if (!newest) return;
+    const kind = this.#viewing === conversation && this.#atBottom ? "seen" : "delivered";
+    if (this.#receipts[kind] >= newest) return;
+    if (!this.socket.send({ [kind]: { conversation, up_to: newest } })) return; // sent again once connected
+    this.#receipts[kind] = newest;
+    if (kind === "seen") this.#receipts.delivered = newest; // seen implies delivered
+  }
+
+  /* ---- typing ---- */
+
+  // Called on every keystroke with whether there is unsent text.
+  setTyping = (on) => {
+    const conversation = this.state.activeId;
+    const sent = this.#typingSent;
+    if (on) {
+      if (sent.conversation === conversation && Date.now() - sent.at < TYPING_REPEAT) return;
+      this.stopTyping(conversation);
+      this.socket.send({ typing: { conversation, on: true } });
+      this.#typingSent = { conversation, at: Date.now() };
+    } else {
+      this.stopTyping();
+    }
+  };
+
+  // Tell the other side we stopped, unless we are still typing in `except`.
+  stopTyping = (except = null) => {
+    const { conversation } = this.#typingSent;
+    if (!conversation || conversation === except) return;
+    this.socket.send({ typing: { conversation, on: false } });
+    this.#typingSent = { conversation: null, at: 0 };
+  };
+
+  #setTheirTyping(conversation, on) {
+    clearTimeout(this.#typingTimers.get(conversation));
+    this.#typingTimers.delete(conversation);
+    if (on) this.#typingTimers.set(conversation, setTimeout(() => this.#setTheirTyping(conversation, false), TYPING_EXPIRES));
+    if (!!this.state.typing[conversation] !== on) this.#set({ typing: { ...this.state.typing, [conversation]: on } });
   }
 
   /* ---- live updates ---- */
 
   #ready(data) {
     this.#set({ online: new Set(data.online || []), supportOnline: !!data.support_online });
+    this.#receipts = { delivered: 0, seen: 0 };
+    this.#queueReceipt();
     // We are in the live group now, so fetching here leaves no gap.
     this.loadChats();
     if (this.state.activeId) this.#loadThread(this.state.activeId);
@@ -200,6 +272,12 @@ export class ChatStore {
 
   #receive(data) {
     if (data.presence) return this.#presence(data.presence);
+    if (data.typing) return this.#setTheirTyping(data.typing.conversation, data.typing.on);
+    if (data.receipt) {
+      const thread = this.state.threads[data.receipt.conversation];
+      if (thread) this.#setThread(data.receipt.conversation, applyReceipt(thread, data.receipt));
+      return;
+    }
     if (data.favorite) return this.onFavorite(data.favorite);
     if (data.message_deleted) this.#dropMessage(data.message_deleted.conversation, data.message_deleted.id);
     if (!data.conversation) return;
@@ -213,6 +291,8 @@ export class ChatStore {
     this.#set({ chats: [conversation, ...this.state.chats.filter((c) => c.id !== conversation.id)] });
     this.#saved(message);
     const mine = message.from_admin === this.user.is_admin;
+    if (!mine) this.#setTheirTyping(message.conversation, false);
+    this.#fetchQuote(message);
     if (!mine && message.conversation !== this.#viewing) {
       const unread = this.state.unread;
       this.#set({ unread: { ...unread, [message.conversation]: (unread[message.conversation] || 0) + 1 } });
@@ -236,6 +316,14 @@ export class ChatStore {
     if (message.client_id) this.#confirm(new Set([message.client_id]));
   }
 
+  // Broadcasts name the quoted message by id only. If we don't have it, the
+  // history response has what we are allowed to see of it.
+  #fetchQuote({ id, conversation }) {
+    const thread = this.state.threads[conversation];
+    const reply = thread?.items.find((m) => m.id === id)?.reply;
+    if (thread?.loaded && isBareReply(reply) && !thread.items.some((m) => m.id === reply.id)) this.#loadThread(conversation);
+  }
+
   #dropMessage(conversation, id) {
     this.#deleted.add(id);
     const thread = this.state.threads[conversation];
@@ -245,12 +333,14 @@ export class ChatStore {
   /* ---- sending ---- */
 
   // Shows the message at once; delivery happens in the background, in order.
-  send = (text, file) => {
+  send = (text, file, replyTo) => {
+    this.stopTyping();
     const clientId = newId();
     const conversation = this.state.activeId;
     this.#set({ outbox: [...this.state.outbox, {
       id: clientId, client_id: clientId, conversation, text, file,
       image: file ? URL.createObjectURL(file) : null,
+      reply: replyTo ? quoteFrom(replyTo) : null,
       from_admin: this.user.is_admin, created: new Date().toISOString(),
       pending: "sending", progress: null, offline: false,
     }] });
@@ -295,13 +385,14 @@ export class ChatStore {
   }
 
   // Safe to repeat: the server recognises client_id and returns the first copy.
-  async #post({ conversation, client_id, text, file }) {
+  async #post({ conversation, client_id, text, file, reply }) {
     const path = `conversations/${conversation}/messages/`;
     const token = this.user.token;
-    if (!file) return api(path, { token, method: "POST", body: { text, client_id }, timeout: SEND_TIMEOUT });
+    if (!file) return api(path, { token, method: "POST", body: { text, client_id, reply_to: reply?.id }, timeout: SEND_TIMEOUT });
     const form = new FormData();
     if (text) form.append("text", text);
     form.append("client_id", client_id);
+    if (reply) form.append("reply_to", reply.id);
     form.append("image", await compressImage(file));
     return upload(path, {
       token, form, timeout: UPLOAD_TIMEOUT,

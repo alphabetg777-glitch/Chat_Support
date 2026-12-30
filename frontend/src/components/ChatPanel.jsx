@@ -1,6 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { copyText } from "../chat/copyText";
+import { quoteFrom } from "../chat/messageList";
 import Avatar from "./Avatar";
 import Composer from "./Composer";
+import MessageQuote from "./MessageQuote";
+import MessageStatus from "./MessageStatus";
+import { useToast } from "./Toast";
 
 function dayLabel(iso) {
   const d = new Date(iso);
@@ -74,7 +79,17 @@ function useChatScroll(conversationId, messages, isOwn, onLoadOlder) {
     if (follow.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
   }
 
-  return { boxRef, atBottom, toBottom, onScroll, onImageLoad };
+  // Returns false if the message isn't loaded.
+  function jumpTo(id) {
+    const row = boxRef.current.querySelector(`[data-message="${id}"]`);
+    if (!row) return false;
+    follow.current = false;
+    row.scrollIntoView({ block: "center" });
+    row.animate([{ background: "var(--accent-border)" }, { background: "transparent" }], 1500);
+    return true;
+  }
+
+  return { boxRef, atBottom, toBottom, jumpTo, onScroll, onImageLoad };
 }
 
 // Stays the same when a message being sent becomes a saved one.
@@ -88,13 +103,42 @@ function pendingLabel(m) {
 export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
+  typing, onTyping, onStopTyping, onAtBottom,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
   const [lightbox, setLightbox] = useState(null);
   const [drafts] = useState(() => new Map()); // unsent text per conversation
-  const { boxRef, atBottom, toBottom, onScroll, onImageLoad } =
+  const [replyIds, setReplyIds] = useState({}); // conversation id -> message being replied to
+  const toast = useToast();
+  const { boxRef, atBottom, toBottom, jumpTo, onScroll, onImageLoad } =
     useChatScroll(conversation.id, messages, (m) => m.from_admin === user.is_admin, onLoadOlder);
+
+  useEffect(() => onAtBottom(atBottom), [atBottom, onAtBottom]);
+
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  const replyMessage = byId.get(replyIds[conversation.id]);
+  const setReply = (id) => setReplyIds((prev) => ({ ...prev, [conversation.id]: id }));
+
+  function sideName(fromAdmin) {
+    if (fromAdmin) return user.is_admin ? "Support" : "Support team";
+    return user.is_admin ? conversation.customer : "You";
+  }
+
+  // The loaded original is fresher than the copy that came with the reply.
+  function quoteOf(m) {
+    const original = byId.get(m.reply.id);
+    return original ? quoteFrom(original) : m.reply;
+  }
+
+  function goTo(id) {
+    if (!jumpTo(id)) toast("That message is further up. Load older messages to see it.");
+  }
+
+  async function copy(text) {
+    if (await copyText(text)) toast("Copied.");
+    else toast("Couldn't copy the message.", "error");
+  }
 
   function startEdit(m) {
     setEditingId(m.id);
@@ -169,7 +213,7 @@ export default function ChatPanel({
           ) : (
             <div key={b.key} className={b.from_admin === user.is_admin ? "msg-group own" : "msg-group"}>
               {b.msgs.map((m, i) => (
-                <div key={keyOf(m)} className={b.from_admin === user.is_admin ? "msg-row own" : "msg-row"}>
+                <div key={keyOf(m)} data-message={m.id} className={b.from_admin === user.is_admin ? "msg-row own" : "msg-row"}>
                   {b.from_admin !== user.is_admin &&
                     (i === b.msgs.length - 1
                       ? <Avatar name={talkingTo || "?"} size={26} />
@@ -195,6 +239,9 @@ export default function ChatPanel({
                       </span>
                     ) : (
                       <>
+                        {m.reply && (
+                          <MessageQuote quote={quoteOf(m)} name={sideName(quoteOf(m).from_admin)} onClick={() => goTo(m.reply.id)} />
+                        )}
                         {m.image && (
                           <img
                             className="msg-img"
@@ -215,6 +262,9 @@ export default function ChatPanel({
                             </>
                           )}
                           {m.edited && <span>· edited</span>}
+                          {!m.pending && b.from_admin === user.is_admin && <MessageStatus message={m} />}
+                          {!m.pending && <button className="msg-action" onClick={() => setReply(m.id)}>reply</button>}
+                          {m.text && <button className="msg-action" onClick={() => copy(m.text)}>copy</button>}
                           {!m.pending && user.is_admin && m.text && (
                             <button className="msg-edit" onClick={() => startEdit(m)}>edit</button>
                           )}
@@ -230,10 +280,17 @@ export default function ChatPanel({
             </div>
           )
         )}
+        {typing && (
+          <div className="typing" role="status">
+            {talkingTo} is typing<span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
+          </div>
+        )}
         {!atBottom && <button className="btn btn-outline btn-sm to-latest" onClick={toBottom}>↓ Latest messages</button>}
       </div>
 
-      <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend} />
+      <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend}
+        replyTo={replyMessage && { message: replyMessage, quote: quoteFrom(replyMessage), name: sideName(replyMessage.from_admin) }}
+        onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} />
 
       {lightbox && (
         <div className="lightbox" onClick={() => setLightbox(null)}>

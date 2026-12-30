@@ -39,7 +39,7 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
       onShowAuth("login");
     },
   }));
-  const { chats, threads, outbox, unread, online, supportOnline, status, activeId, loadError } =
+  const { chats, threads, outbox, unread, online, supportOnline, typing, status, activeId, loadError } =
     useSyncExternalStore(store.subscribe, store.getState);
   const thread = threads[activeId] || EMPTY_THREAD;
   const messages = useMemo(() => visibleMessages(thread, outbox, activeId), [thread, outbox, activeId]);
@@ -198,6 +198,10 @@ const GAMES = [
     onDiscard: store.discard,
     onLoadOlder: store.loadOlder,
     onReload: store.reload,
+    typing: !!typing[activeId],
+    onTyping: store.setTyping,
+    onStopTyping: store.stopTyping,
+    onAtBottom: store.setAtBottom,
   };
 
   const trendingGames = GAMES.filter((g) => g.trending);

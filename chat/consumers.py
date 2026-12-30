@@ -2,6 +2,7 @@ from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
 from .auth import find_session
+from .receipts import EventLimit, customer_of, mark_received, valid_id
 
 session_for = database_sync_to_async(find_session)
 
@@ -16,6 +17,12 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
     session_group = None
     user = None
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.receipt_limit = EventLimit(40, 10)
+        self.typing_limit = EventLimit(20, 10)
+        self.typing_target = (None, None) # last conversation typed in, and its customer
+
     async def connect(self):
         await self.accept() # sends nothing until a valid token arrives
 
@@ -28,6 +35,11 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             # conversation this user is actively reading.
             if "ping" in content:
                 await self.send_json({"pong": 1})
+            for kind in ("delivered", "seen"):
+                if kind in content:
+                    await self._receipt(kind, content[kind])
+            if "typing" in content:
+                await self._typing(content["typing"])
             if "viewing" not in content:
                 return
             viewing = content.get("viewing")
@@ -84,6 +96,34 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             if not ONLINE_ADMINS:
                 await self._notify_customers_support(False)
         await self._broadcast_presence(self.user, False)
+
+    async def _receipt(self, kind, data):
+        # Customers only: support's reading is neither recorded nor shared.
+        if self.user.is_staff or not isinstance(data, dict):
+            return
+        conversation, up_to = data.get("conversation"), data.get("up_to")
+        if not (valid_id(conversation) and valid_id(up_to) and self.receipt_limit.allow()):
+            return
+        at = await database_sync_to_async(mark_received)(self.user.id, conversation, up_to, kind == "seen")
+        if at:
+            await self.channel_layer.group_send("admins", { "type" : "chat.update", "data" : {
+                "receipt" : { "conversation" : conversation, "kind" : kind, "up_to" : up_to, "at" : at.isoformat() },
+            }})
+
+    async def _typing(self, data):
+        if not isinstance(data, dict) or not valid_id(data.get("conversation")) or not self.typing_limit.allow():
+            return
+        conversation = data["conversation"]
+        if self.typing_target[0] != conversation:
+            self.typing_target = (conversation, await database_sync_to_async(customer_of)(conversation))
+        customer = self.typing_target[1]
+        if customer is None or not (self.user.is_staff or customer == self.user.id):
+            return
+        # Only to the other side, and without saying which agent is typing.
+        group = f"user_{customer}" if self.user.is_staff else "admins"
+        await self.channel_layer.group_send(group, { "type" : "chat.update", "data" : {
+            "typing" : { "conversation" : conversation, "on" : bool(data.get("on")) },
+        }})
 
     async def _broadcast_presence(self, user, online):
         await self.channel_layer.group_send("admins", { "type" : "chat.update", "data" : {

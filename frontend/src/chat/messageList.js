@@ -5,6 +5,21 @@ export const EMPTY_THREAD = { items: [], hasMore: false, loaded: false, failed: 
 
 const lastId = (items) => (items.length ? items[items.length - 1].id : 0);
 
+// A newer copy of a message we hold. Broadcast copies leave out receipts and
+// quoted text, and a slow response can be older than a receipt: keep what we know.
+function combine(old, fresh) {
+  if (!old) return fresh;
+  const next = { ...old, ...fresh };
+  if (old.reply && isBareReply(fresh.reply)) next.reply = old.reply;
+  for (const field of ["delivered_at", "seen_at"]) {
+    if (old[field] && !fresh[field]) next[field] = old[field];
+  }
+  return next;
+}
+
+// A quote as broadcast: an id without the quoted content.
+export const isBareReply = (reply) => !!reply?.id && reply.text === undefined;
+
 // Combine a freshly fetched newest page with what we already hold.
 // `knownMax` is the newest id we held when the request started: anything above
 // it arrived live during the request, so the page may not include it.
@@ -18,8 +33,9 @@ export function mergeLatest(thread, page, knownMax) {
   if (full && thread.items.some((m) => m.id >= page[0].id && m.id <= knownMax)) {
     older = thread.items.filter((m) => m.id < page[0].id);
   }
+  const known = new Map(thread.items.map((m) => [m.id, m]));
   return {
-    items: [...older, ...page, ...live],
+    items: [...older, ...page.map((m) => combine(known.get(m.id), m)), ...live],
     hasMore: older.length ? thread.hasMore : full,
     loaded: true,
     failed: false,
@@ -34,7 +50,7 @@ export function prependOlder(thread, page, before) {
 export function upsert(thread, message) {
   const { items } = thread;
   const i = items.findIndex((m) => m.id === message.id);
-  if (i !== -1) return { ...thread, items: items.with ? items.with(i, message) : items.map((m, n) => (n === i ? message : m)) };
+  if (i !== -1) return { ...thread, items: items.map((m, n) => (n === i ? combine(m, message) : m)) };
   // An edit to something we don't show: not loaded yet, or hidden for us.
   if (message.edited) return thread;
   if (message.id > lastId(items)) return { ...thread, items: [...items, message] };
@@ -43,8 +59,20 @@ export function upsert(thread, message) {
 }
 
 export function remove(thread, id) {
-  return { ...thread, items: thread.items.filter((m) => m.id !== id) };
+  return { ...thread, items: thread.items.filter((m) => m.id !== id)
+    .map((m) => (m.reply?.id === id ? { ...m, reply: { id: null } } : m)) };
 }
+
+// The customer got or saw support's messages up to an id. Only touches messages
+// that are loaded.
+export function applyReceipt(thread, { kind, up_to, at }) {
+  return { ...thread, items: thread.items.map((m) => {
+    if (!m.from_admin || m.id > up_to) return m;
+    return { ...m, delivered_at: m.delivered_at || at, seen_at: m.seen_at || (kind === "seen" ? at : null) };
+  }) };
+}
+
+export const quoteFrom = (m) => ({ id: m.id, text: m.text, has_image: !!m.image, from_admin: m.from_admin });
 
 // Saved messages followed by the ones still being sent.
 export function visibleMessages(thread, outbox, conversation) {

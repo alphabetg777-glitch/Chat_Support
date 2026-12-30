@@ -2,6 +2,8 @@ from django.db import models
 from django.conf import settings
 from django.utils import timezone
 
+from .files import ChatFileStorage
+
 # Create your models here.
 class Conversation(models.Model):
     customer = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
@@ -15,7 +17,7 @@ class Message(models.Model):
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="messages")
     sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     text = models.TextField(max_length=2000, blank=True)
-    image = models.ImageField(upload_to="chat_images/", blank=True)
+    image = models.ImageField(upload_to="chat_images/", storage=ChatFileStorage(), blank=True)
     edited = models.BooleanField(default=False)
     hidden_for = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True,
                                         related_name="hidden_messages")

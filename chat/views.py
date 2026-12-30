@@ -37,6 +37,7 @@ from pywebpush import WebPushException, webpush
 
 from .auth import (AuthThrottle, DailyImageThrottle, ImageThrottle, MessageThrottle,
                    record_failure, start_session, too_many_failures)
+from .files import check_orphan_files
 from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ logger = logging.getLogger(__name__)
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
+CLEANUP_BATCH = 500
 CLEANUP_INTERVAL = 24 * 60 * 60 # seconds
 MAX_PAGE_SIZE = 100
 QUOTE_LENGTH = 120
@@ -123,7 +125,12 @@ def send_otp(user):
 
 
 def cleanup_old_messages():
-    Message.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).delete()
+    """Delete expired messages a few at a time, so chat never waits long on the
+    database. Their files follow (see files.py)."""
+    expired = Message.objects.filter(created__lt=timezone.now() - MESSAGE_TTL).order_by("id")
+    while ids := list(expired.values_list("pk", flat=True)[:CLEANUP_BATCH]):
+        Message.objects.filter(pk__in=ids).delete()
+    check_orphan_files()
 
 
 def schedule_cleanup():
@@ -576,8 +583,6 @@ def edit_message(request, pk):
             return Response(status=204)
         chat = message.conversation
         message_id = message.pk
-        if message.image:
-            message.image.delete(save=False)
         message.delete()
         try:
             broadcast_data(chat, {

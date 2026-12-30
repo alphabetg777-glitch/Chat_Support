@@ -104,7 +104,7 @@ export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
   typing, onTyping, onStopTyping, onAtBottom,
-  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onImageError,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
@@ -265,6 +265,7 @@ export default function ChatPanel({
                             alt="attachment"
                             loading="lazy"
                             onLoad={onImageLoad}
+                            onError={() => !m.pending && onImageError(conversation.id, m.id, m.image)}
                             onClick={() => setLightbox(m.image)}
                           />
                         )}

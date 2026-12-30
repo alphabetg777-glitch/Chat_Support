@@ -121,7 +121,9 @@ scp -r dist/* user@server:/var/www/chatsupport/
 - [ ] `DEBUG=False`, real `SECRET_KEY`, tight `ALLOWED_HOSTS`/`CORS_ALLOWED_ORIGINS`/`CSRF_TRUSTED_ORIGINS`
 - [ ] `DB_*` set (Postgres, not SQLite), `REDIS_URL` set
 - [ ] `sudo systemctl status chatsupport` → active; `journalctl -u chatsupport -f` for logs
-- [ ] `media/chat_images/` is writable by the service user; send an image and confirm `/media/...` returns 200
+- [ ] `media/chat_images/` is writable by the service user; send an image and confirm it shows for both sides
+- [ ] `.env` has `MEDIA_ACCEL_PREFIX=/protected-media/`, matching the `internal` location in Nginx; `/media/chat_images/<file>` returns 404
+- [ ] `manage.py orphan_files` lists nothing unexpected; then set `REMOVE_ORPHAN_FILES=True` so the daily cleanup removes leftovers
 - [ ] `curl https://chat.example.com/admin/` → 200/302; site loads; WS connects (DevTools → Network → WS)
 - [ ] Brevo domain authenticated; test a registration → OTP lands in inbox
 - [ ] PWA installable (manifest + sw.js served from `/`), 🔔 toggle subscribes, a reply triggers a notification — see PWA_SETUP.md

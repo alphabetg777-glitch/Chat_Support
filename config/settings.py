@@ -154,6 +154,12 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
+# Private Nginx location that sends chat files (see deploy/nginx.conf). Without
+# it Django sends them itself: fine for development, slow for a live server.
+MEDIA_ACCEL_PREFIX = os.environ.get("MEDIA_ACCEL_PREFIX", "")
+# Let the daily cleanup remove chat files that no message uses. Until then it
+# only logs how many there are; review them first with `manage.py orphan_files`.
+REMOVE_ORPHAN_FILES = os.environ.get("REMOVE_ORPHAN_FILES", "False").lower() in ("1", "true", "yes")
 
 
 # Email

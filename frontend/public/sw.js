@@ -4,7 +4,7 @@
 
 // Bump this on every deploy that changes the precached assets: clients keep
 // serving anything already in the named cache until the name changes.
-const CACHE = "alphabet777-v2";
+const CACHE = "alphabet777-v3";
 const APP_SHELL = ["/", "/index.html", "/manifest.webmanifest",
                    "/icons/icon-192.png", "/icons/icon-512.png"];
 

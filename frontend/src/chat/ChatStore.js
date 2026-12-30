@@ -50,6 +50,8 @@ export class ChatStore {
   #loadingNewer = new Set();
   #pinRequests = new Map();  // conversation id -> latest request, so an old answer is ignored
   #latestFromSupport = new Map(); // conversation id -> newest message id, shown or not
+  #failedImages = new Set(); // photo links that did not load
+  #imageRefresh = Promise.resolve();
   #deleted = new Set();      // so a slow fetch can't bring a deleted message back
   #events = 0;               // counts live conversation updates...
   #chatEvent = new Map();    // ...and remembers the last one per conversation
@@ -225,6 +227,27 @@ export class ChatStore {
       this.onError(e.message);
       if (!this.state.threads[conversation].loaded) this.#loadThread(conversation);
     }
+  };
+
+  // Links to photos expire after a day or two, which a tab left open can outlive.
+  // Fetches new ones for this message and those before it; once per link.
+  refreshImage = (conversation, id, url) => {
+    if (this.#failedImages.has(url)) return;
+    this.#failedImages.add(url);
+    this.#imageRefresh = this.#imageRefresh.then(async () => {
+      const shown = this.state.threads[conversation]?.items.find((m) => m.id === id);
+      if (shown?.image !== url) return; // an earlier refresh covered it
+      try {
+        const page = await this.#get(`conversations/${conversation}/messages/?limit=${PAGE_SIZE}&before=${id + 1}`);
+        const images = new Map(page.map((m) => [m.id, m.image]));
+        const thread = this.state.threads[conversation];
+        this.#setThread(conversation, {
+          ...thread, items: thread.items.map((m) => (images.has(m.id) ? { ...m, image: images.get(m.id) } : m)),
+        });
+      } catch {
+        this.#failedImages.delete(url); // offline, perhaps: allow another try
+      }
+    });
   };
 
   clearFocus = () => this.#set({ focus: null });

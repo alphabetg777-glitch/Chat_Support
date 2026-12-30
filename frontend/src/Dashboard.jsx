@@ -231,6 +231,7 @@ const GAMES = [
     onGoTo: store.goToMessage,
     onGoLive: store.goLive,
     onLoadNewer: store.loadNewer,
+    onImageError: store.refreshImage,
     onReact: (id, emoji) => attempt(() => store.react(id, emoji)),
     onPin: (id, on) => attempt(() => store.pin(id, on)),
     onSave: (id, on) => attempt(() => store.save(id, on)),

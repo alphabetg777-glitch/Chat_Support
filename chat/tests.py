@@ -1,11 +1,14 @@
 import io
+import os
 import tempfile
+import time
 import uuid
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.utils import timezone
 from PIL import Image
 
@@ -16,7 +19,7 @@ from .views import send_otp
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from .models import PushSubscription
@@ -383,7 +386,7 @@ class ImageUploadTests(TestCase):
                 data = self.picture(fmt, **options)
                 response = self.upload(data, "my photo.html", "image/png")
                 self.assertEqual(response.status_code, 201)
-                self.assertRegex(response.data["image"], rf"^/media/chat_images/[0-9a-f]{{32}}\.{extension}$")
+                self.assertRegex(response.data["image"], rf"^/api/files/\d+/[\w-]+/chat_images/[0-9a-f]{{32}}\.{extension}$")
                 with self.chat.messages.last().image.open() as stored:
                     self.assertEqual(stored.read(), data)
 
@@ -784,3 +787,133 @@ class MessageActionTests(TestCase):
         self.assertEqual(texts(f"around={ids[4]}&limit=4"), ["m2", "m3", "m4", "m6", "m7"])
         self.assertEqual(texts(f"around={2 ** 70}"), 400)
         self.assertEqual(texts(f"around={ids[1]}", self.other), 404)
+
+
+class ChatFileTests(TestCase):
+    def setUp(self):
+        from .models import Conversation
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_override = override_settings(MEDIA_ROOT=media.name)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+        self.addCleanup(patch.stopall)
+        patch("chat.views.run_in_background").start()
+        patch("chat.views.broadcast_data").start()
+        self.customer = User.objects.create_user("customer")
+        self.boss = User.objects.create_superuser("boss")
+        self.chat = Conversation.objects.create(customer=self.customer)
+
+    def message(self, age=0, name="a.png", data=b"picture"):
+        from .models import Message
+        m = Message.objects.create(conversation=self.chat, sender=self.customer, image=SimpleUploadedFile(name, data))
+        if age:
+            Message.objects.filter(pk=m.pk).update(created=timezone.now() - timedelta(days=age))
+        return m
+
+    def stored(self, m):
+        return m.image.storage.exists(m.image.name)
+
+    def test_files_go_with_their_message_however_it_is_deleted(self):
+        from .models import Message
+        from .views import cleanup_old_messages
+        def superuser_delete(m):
+            client = APIClient()
+            client.force_authenticate(self.boss)
+            self.assertEqual(client.delete(f"/api/messages/{m.pk}/").status_code, 204)
+        for age, remove in ((31, lambda m: cleanup_old_messages()), (0, superuser_delete),
+                            (0, lambda m: Message.objects.filter(pk=m.pk).delete()), (0, lambda m: self.customer.delete())):
+            m = self.message(age)
+            with self.captureOnCommitCallbacks(execute=True):
+                remove(m)
+                self.assertTrue(self.stored(m)) # nothing is removed before the commit
+            self.assertFalse(self.stored(m))
+            self.assertFalse(Message.objects.filter(pk=m.pk).exists())
+
+    def test_cleanup_works_through_batches_and_keeps_newer_messages(self):
+        from .models import Message
+        from .views import cleanup_old_messages
+        old, new = [self.message(31) for _ in range(5)], self.message(29)
+        with patch("chat.views.CLEANUP_BATCH", 2), self.captureOnCommitCallbacks(execute=True):
+            cleanup_old_messages()
+        self.assertEqual(list(Message.objects.all()), [new])
+        self.assertEqual([self.stored(m) for m in [*old, new]], [False] * 5 + [True])
+
+    def test_failed_deletion_keeps_the_file(self):
+        m = self.message()
+        with self.captureOnCommitCallbacks(execute=True):
+            with self.assertRaises(RuntimeError), transaction.atomic():
+                m.delete()
+                raise RuntimeError
+        self.assertTrue(self.stored(m))
+
+    def test_a_file_that_cannot_be_removed_does_not_stop_the_deletion(self):
+        m = self.message()
+        with patch("chat.files.ChatFileStorage.delete", side_effect=PermissionError), \
+                self.assertLogs("chat.files", "ERROR"), self.captureOnCommitCallbacks(execute=True):
+            m.delete()
+
+    def test_links_open_without_signing_in_and_expire(self):
+        m = self.message()
+        url = m.image.url
+        self.assertEqual(url, m.image.url)
+        response = Client().get(url)
+        self.assertEqual((response.status_code, b"".join(response.streaming_content)), (200, b"picture"))
+        self.assertEqual(response["Content-Type"], "image/png")
+        self.assertIn("private", response["Cache-Control"])
+        now = time.time()
+        for days, status in ((0.9, 200), (2.1, 403)):
+            with patch("chat.files.time.time", return_value=now + days * 86400):
+                self.assertEqual(Client().get(url).status_code, status)
+
+    def test_altered_links_are_refused(self):
+        url = self.message().image.url
+        other = self.message(name="b.png").image.name
+        _, _, _, expires, signature, folder, name = url.split("/")
+        for path in (f"{int(expires) + 86400}/{signature}/{folder}/{name}", f"{expires}/{signature}/{other}",
+                     f"{expires}/x{signature[1:]}y/{folder}/{name}", f"{expires}/{signature}/branding/{name}",
+                     f"{expires}/{signature}/{folder}/../../db.sqlite3", f"{expires}/{'é' * 5}/{folder}/{name}"):
+            self.assertEqual(Client().get(f"/api/files/{path}").status_code, 403, path)
+
+    def test_missing_files_and_unsafe_types(self):
+        m, page = self.message(), self.message(name="old page.html", data=b"<script>")
+        m.image.storage.delete(m.image.name)
+        self.assertEqual(Client().get(m.image.url).status_code, 404)
+        response = Client().get(page.image.url)
+        self.assertEqual((response["Content-Type"], response["Content-Disposition"]), ("application/octet-stream", "attachment"))
+        response.close()
+
+    @override_settings(MEDIA_ACCEL_PREFIX="/protected-media/")
+    def test_nginx_is_asked_to_send_the_file(self):
+        m = self.message(name="my photo.png")
+        response = Client().get(m.image.url)
+        self.assertEqual(response["X-Accel-Redirect"], "/protected-media/chat_images/my_photo.png")
+        self.assertEqual((response.content, response["Content-Type"]), (b"", "image/png"))
+        self.assertNotIn("X-Accel-Redirect", Client().get(m.image.url.replace("/chat_images/", "/chat_images/x")))
+
+    def test_orphan_check(self):
+        from django.core.files.storage import default_storage
+        from django.core.management import call_command
+        used, fresh = self.message(), "chat_images/fresh.png"
+        orphan, logo = "chat_images/orphan.png", "branding/logo.png"
+        for name in (fresh, orphan, logo):
+            default_storage.save(name, SimpleUploadedFile("x", b"x"))
+        old = time.time() - 2 * 86400
+        for name in (used.image.name, orphan, logo):
+            os.utime(default_storage.path(name), (old, old))
+        left = lambda: {n for n in (used.image.name, fresh, orphan, logo) if default_storage.exists(n)}
+        from .files import check_orphan_files, orphan_files
+        self.assertEqual(orphan_files(), [orphan])
+        out = io.StringIO()
+        call_command("orphan_files", stdout=out)
+        self.assertIn("1 files found, none removed", out.getvalue())
+        with self.assertLogs("chat.files", "WARNING"):
+            check_orphan_files()
+        self.assertEqual(len(left()), 4) # both only report
+        with override_settings(REMOVE_ORPHAN_FILES=True), self.assertLogs("chat.files", "WARNING"):
+            check_orphan_files()
+        self.assertEqual(left(), {used.image.name, fresh, logo})
+
+    def test_orphan_check_without_any_uploads(self):
+        from .files import orphan_files
+        self.assertEqual(orphan_files(), [])

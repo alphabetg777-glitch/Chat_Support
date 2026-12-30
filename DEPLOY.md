@@ -106,8 +106,14 @@ source venv/bin/activate
 pip install -r requirements.txt
 python manage.py migrate
 python manage.py collectstatic --noinput
-cd frontend && npm ci && npm run build && sudo cp -r dist/* /var/www/chatsupport/
-sudo systemctl restart chatsupport
+sudo systemctl restart chatsupport     # backend first: new clients rely on it
+```
+
+Then the frontend. On a small server, build it on your own machine so the build doesn't compete with live chat:
+
+```bash
+cd frontend && npm ci && npm run build
+scp -r dist/* user@server:/var/www/chatsupport/
 ```
 
 ## Checklist

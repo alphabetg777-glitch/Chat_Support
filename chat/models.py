@@ -18,6 +18,12 @@ class Message(models.Model):
     sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     text = models.TextField(max_length=2000, blank=True)
     image = models.ImageField(upload_to="chat_images/", storage=ChatFileStorage(), blank=True)
+    # A document, or a voice note if audio_seconds is set. A message has at most
+    # one attachment, image included.
+    file = models.FileField(upload_to="chat_files/", storage=ChatFileStorage(), blank=True)
+    file_name = models.CharField(max_length=120, blank=True) # as the sender named it, for show only
+    file_size = models.PositiveIntegerField(default=0)
+    audio_seconds = models.PositiveSmallIntegerField(null=True, blank=True)
     edited = models.BooleanField(default=False)
     hidden_for = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True,
                                         related_name="hidden_messages")

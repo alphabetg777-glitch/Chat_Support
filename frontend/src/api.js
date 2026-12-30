@@ -47,7 +47,7 @@ export function upload(path, { token, form, onProgress, timeout }) {
             let data = {};
             try { data = JSON.parse(xhr.responseText); } catch { /* e.g. an HTML error page from Nginx */ }
             if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-            else reject(apiError(xhr.status, xhr.status === 413 ? { error: "That image is too large to upload." } : data));
+            else reject(apiError(xhr.status, xhr.status === 413 ? { error: "That file is too large to upload." } : data));
         };
         xhr.onerror = () => reject(new Error("Could not reach the server."));
         xhr.ontimeout = () => reject(new Error("The upload took too long."));

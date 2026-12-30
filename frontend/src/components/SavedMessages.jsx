@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { messagePreview } from "../chat/attachments";
 
 const PAGE_SIZE = 50; // SAVED_PAGE_SIZE on the server
 
@@ -53,7 +54,7 @@ export default function SavedMessages({ user, load, onOpen, onUnsave, onClose })
                   {user.is_admin && s.message.from_admin && ` to ${s.customer}`}
                   {" · "}{new Date(s.message.created).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
                 </small>
-                <span>{s.message.text || "📷 Photo"}</span>
+                <span>{messagePreview(s.message)}</span>
               </button>
               <button className="icon-btn" onClick={() => unsave(s)} aria-label="Remove from saved">×</button>
             </li>

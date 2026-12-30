@@ -1283,6 +1283,94 @@ textarea {
   border-top: 1px solid var(--border);
 }
 
+.composer[hidden] {
+  display: none;
+}
+
+.recorder {
+  align-items: center;
+}
+
+.recorder-status {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.recorder-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: typing-dot 1.2s infinite;
+}
+
+.voice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 230px;
+  max-width: 100%;
+}
+
+.voice-play {
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.22);
+  color: inherit;
+  font-size: 12px;
+}
+
+.msg-row:not(.own) .voice-play {
+  background: var(--accent);
+  color: #17120a;
+}
+
+.voice input {
+  flex: 1;
+  min-width: 0;
+  accent-color: currentColor;
+}
+
+.voice-time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-failed a {
+  color: inherit;
+}
+
+.document {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 8px 10px;
+  border: 1px solid currentColor;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.document-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+}
+
+.document small {
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
 .composer textarea {
   flex: 1;
   padding: 10px 14px;

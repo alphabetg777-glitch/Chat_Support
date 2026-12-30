@@ -1,6 +1,5 @@
 import { useState } from "react";
-
-const preview = (m) => m.text || "📷 Photo";
+import { messagePreview } from "../chat/attachments";
 
 // Pinned messages above the chat: the newest, or all of them when expanded.
 export default function PinnedBanner({ pins, onOpen, onUnpin }) {
@@ -12,8 +11,8 @@ export default function PinnedBanner({ pins, onOpen, onUnpin }) {
         {(expanded ? pins : pins.slice(0, 1)).map((m) => (
           <li key={m.id}>
             <span aria-hidden="true">📌</span>
-            <button className="pinned-text" onClick={() => onOpen(m.id)} title="Go to message">{preview(m)}</button>
-            <button className="icon-btn" onClick={() => onUnpin(m.id)} aria-label={`Unpin: ${preview(m)}`}>×</button>
+            <button className="pinned-text" onClick={() => onOpen(m.id)} title="Go to message">{messagePreview(m)}</button>
+            <button className="icon-btn" onClick={() => onUnpin(m.id)} aria-label={`Unpin: ${messagePreview(m)}`}>×</button>
           </li>
         ))}
       </ul>

@@ -1,12 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { linkExpired } from "../chat/attachments";
 import { copyText } from "../chat/copyText";
 import { quoteFrom } from "../chat/messageList";
 import Avatar from "./Avatar";
 import Composer from "./Composer";
+import DocumentMessage from "./DocumentMessage";
 import MessageFooter from "./MessageFooter";
 import MessageQuote from "./MessageQuote";
+import Modal from "./Modal";
 import PinnedBanner from "./PinnedBanner";
 import { useToast } from "./Toast";
+import VoiceMessage from "./VoiceMessage";
 
 function dayLabel(iso) {
   const d = new Date(iso);
@@ -104,11 +108,12 @@ export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online,
   onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
   typing, onTyping, onStopTyping, onAtBottom,
-  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onImageError,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editText, setEditText] = useState("");
   const [lightbox, setLightbox] = useState(null);
+  const [untrusted, setUntrusted] = useState(null); // a customer's document support is about to open
   const [drafts] = useState(() => new Map()); // unsent text per conversation
   const [replyIds, setReplyIds] = useState({}); // conversation id -> message being replied to
   const toast = useToast();
@@ -146,6 +151,17 @@ export default function ChatPanel({
   async function copy(text) {
     if (await copyText(text)) toast("Copied.");
     else toast("Couldn't copy the message.", "error");
+  }
+
+  async function download(m) {
+    setUntrusted(null);
+    let url = m.file.url;
+    if (linkExpired(url)) url = await onRefreshLink(conversation.id, m.id, url);
+    if (!url || linkExpired(url)) return toast("Couldn't get the document. Check your connection and try again.", "error");
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = m.file.name;
+    link.click();
   }
 
   function startEdit(m) {
@@ -265,10 +281,12 @@ export default function ChatPanel({
                             alt="attachment"
                             loading="lazy"
                             onLoad={onImageLoad}
-                            onError={() => !m.pending && onImageError(conversation.id, m.id, m.image)}
+                            onError={() => !m.pending && onRefreshLink(conversation.id, m.id, m.image)}
                             onClick={() => setLightbox(m.image)}
                           />
                         )}
+                        {m.audio && <VoiceMessage audio={m.audio} onLinkExpired={() => onRefreshLink(conversation.id, m.id, m.audio.url)} />}
+                        {m.file && <DocumentMessage file={m.file} onOpen={() => (user.is_admin && !m.from_admin ? setUntrusted(m) : download(m))} />}
                         {m.text}
                         <MessageFooter message={m} own={b.from_admin === user.is_admin} user={user} time={timeLabel(m.created)} on={handlers} />
                       </>
@@ -281,7 +299,7 @@ export default function ChatPanel({
         )}
         {typing && (
           <div className="typing" role="status">
-            {talkingTo} is typing<span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
+            {talkingTo} is {typing === "recording" ? "recording audio" : "typing"}<span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
           </div>
         )}
         {(!atBottom || hasNewer) && <button className="btn btn-outline btn-sm to-latest" onClick={() => { if (hasNewer) onGoLive(); toBottom(); }}>↓ Latest messages</button>}
@@ -289,7 +307,14 @@ export default function ChatPanel({
 
       <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend}
         replyTo={replyMessage && { message: replyMessage, quote: quoteFrom(replyMessage), name: sideName(replyMessage.from_admin) }}
-        onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} />
+        onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} onScreen={onScreen} />
+
+      {untrusted && (
+        <Modal title="Open a customer's document?" confirmLabel="Download" onConfirm={() => download(untrusted)} onClose={() => setUntrusted(null)}>
+          “{untrusted.file.name}” was sent by {conversation.customer} and has not been scanned for viruses. Only open it if you
+          expected it, and don't turn on editing or follow links inside unless you trust them.
+        </Modal>
+      )}
 
       {lightbox && (
         <div className="lightbox" onClick={() => setLightbox(null)}>

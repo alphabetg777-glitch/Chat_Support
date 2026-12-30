@@ -1,3 +1,5 @@
+import { previewText } from "../chat/attachments";
+
 // The quoted message, in a bubble or above the composer. `quote.id` is null
 // once the original is deleted or removed from this person's view.
 export default function MessageQuote({ quote, name, onClick }) {
@@ -5,7 +7,7 @@ export default function MessageQuote({ quote, name, onClick }) {
   const content = (
     <>
       <strong>{name}</strong>
-      <span className="quote-text">{quote.text || (quote.has_image ? "📷 Photo" : "…")}</span>
+      <span className="quote-text">{previewText(quote.text, quote.kind, "…")}</span>
     </>
   );
   return onClick

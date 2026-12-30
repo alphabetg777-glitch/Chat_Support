@@ -234,7 +234,8 @@ VAPID_CLAIMS_SUB = os.environ.get("VAPID_CLAIMS_SUB", "mailto:admin@example.com"
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES" : ["chat.auth.SessionTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES" : ["rest_framework.permissions.IsAuthenticated"],
-    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min", "message": "40/min", "action": "120/min", "image": "10/min", "image_daily": "60/day"},
+    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min", "message": "40/min", "action": "120/min", "image": "10/min", "image_daily": "60/day",
+                                "document": "5/min", "document_daily": "20/day", "voice": "10/min", "voice_daily": "60/day"},
     # Nginx adds the real client address last in X-Forwarded-For. Anything before
     # it was sent by the client and could be made up to dodge the limits.
     "NUM_PROXIES" : 1,

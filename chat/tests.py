@@ -3,10 +3,13 @@ import os
 import tempfile
 import time
 import uuid
+import zipfile
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
+from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
 from django.utils import timezone
@@ -540,7 +543,7 @@ class ReplyTests(TestCase):
     def test_reply_shows_a_short_quote_and_broadcasts_only_its_id(self):
         response = self.reply(self.staff, self.original.pk)
         self.assertEqual(response.status_code, 201)
-        quote = {"id": self.original.pk, "text": "x" * 120, "has_image": False, "from_admin": False}
+        quote = {"id": self.original.pk, "text": "x" * 120, "has_image": False, "kind": None, "from_admin": False}
         self.assertEqual(response.data["reply"], quote)
         self.assertEqual(self.last(self.customer)["reply"], quote)
         self.assertEqual(self.sent.call_args.args[1]["message"]["reply"], {"id": self.original.pk})
@@ -666,6 +669,9 @@ class LiveEventTests(TransactionTestCase):
             self.assertEqual(await ws[self.staff].receive_json_from(), typing)
             await ws[self.staff].send_json_to(typing)
             self.assertEqual(await ws[self.customer].receive_json_from(), typing) # no agent name
+            recording = {"typing": {"conversation": self.chat.pk, "on": True, "recording": True}}
+            await ws[self.staff].send_json_to(recording)
+            self.assertEqual(await ws[self.customer].receive_json_from(), recording)
             await ws[self.other].send_json_to(typing)
             for socket in ws.values():
                 self.assertTrue(await socket.receive_nothing(0.2))
@@ -917,3 +923,145 @@ class ChatFileTests(TestCase):
     def test_orphan_check_without_any_uploads(self):
         from .files import orphan_files
         self.assertEqual(orphan_files(), [])
+
+
+def office_file(part="word/document.xml", extra=(), types=b"<Types/>"):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, content in (("[Content_Types].xml", types), (part, b"<x/>"), *extra):
+            archive.writestr(name, content)
+    return data.getvalue()
+
+
+WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm" + b"\0" * 50
+MP4 = b"\0\0\0\x1cftypiso5" + b"\0" * 50
+
+
+class DocumentAndVoiceTests(TestCase):
+    def setUp(self):
+        from .models import Conversation
+        cache.clear()
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_override = override_settings(MEDIA_ROOT=media.name)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+        self.addCleanup(patch.stopall)
+        patch("chat.views.run_in_background").start()
+        patch("chat.views.broadcast_data").start()
+        self.customer = User.objects.create_user("customer")
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        self.chat = Conversation.objects.create(customer=self.customer)
+
+    def send(self, user=None, **data):
+        client = APIClient()
+        client.force_authenticate(user or self.staff)
+        return client.post(f"/api/conversations/{self.chat.pk}/messages/", data, format="multipart")
+
+    def document(self, name, data, user=None, **extra):
+        return self.send(user, file=SimpleUploadedFile(name, data), **extra)
+
+    def voice(self, data=WEBM, seconds=7, user=None, **extra):
+        return self.send(user, audio=SimpleUploadedFile("voice", data), audio_seconds=seconds, **extra)
+
+    def test_documents_are_kept_and_only_ever_download(self):
+        for name, data in (("Bill <b>.pdf", b"%PDF-1.7 x"), ("a.TXT", "héllo\n".encode()), ("b.csv", b"a,b\r\n1,\xe9"),
+                           ("utf16.txt", "hi".encode("utf-16")), ("c.docx", office_file()), ("d.xlsx", office_file("xl/workbook.xml"))):
+            with self.subTest(name):
+                response = self.document(name, data)
+                self.assertEqual(response.status_code, 201, response.data)
+                extension = name.rsplit(".")[-1].lower()
+                shown = name[:-len(extension)] + extension
+                file = response.data["file"]
+                self.assertEqual((file["name"], file["size"]), (shown, len(data)))
+                self.assertRegex(file["url"], rf"/chat_files/[0-9a-f]{{32}}\.{extension}$")
+                download = Client().get(file["url"])
+                self.assertEqual(b"".join(download.streaming_content), data)
+                self.assertEqual(download["Content-Type"], "application/octet-stream")
+                self.assertEqual(download["Content-Disposition"], f'attachment; filename="{shown}"')
+
+    def test_disguised_and_unwanted_documents_are_refused(self):
+        many = office_file(extra=[(f"{i:0200}", b"") for i in range(6000)])
+        good = office_file()
+        end = good.rfind(b"PK\x05\x06")
+        zip64 = good[:end] + b"PK\x06\x07" + b"\0" * 16 + good[end:]
+        for name, data in (("a.pdf", b"<script>"), ("a.pdf", b"MZ%PDF-"), ("a.txt", b"MZ\0\1"), ("a.csv", b"\x89PNG\r\n\x1a\n\0"),
+                           ("a.docx", b"PK\x03\x04junk"), ("a.docx", office_file("xl/workbook.xml")), ("a.docx", office_file("other.xml")),
+                           ("a.docx", office_file(extra=[("word/vbaProject.bin", b"x")])),
+                           ("a.xlsx", office_file("xl/workbook.xml", types=b"application/vnd.ms-excel.sheet.macroEnabled.main+xml")),
+                           ("a.docx", many), ("a.docx", zip64), ("a.zip", good), ("a.doc", b"\xd0\xcf\x11\xe0"),
+                           ("a.html", b"<p>"), ("a.svg", b"<svg/>"), ("a.exe", b"MZ"), ("noextension", b"%PDF-"), ("a.pdf", b"")):
+            with self.subTest(name=name, start=data[:12]):
+                self.assertEqual(self.document(name, data).status_code, 400)
+        self.assertEqual(self.chat.messages.count(), 0)
+        self.assertFalse(os.path.exists(os.path.join(settings.MEDIA_ROOT, "chat_files")))
+
+    def test_names_cannot_mislead(self):
+        from .uploads import display_name
+        for name, shown in (("../../etc/passwd.pdf", "passwd.pdf"), ("invoice\u202efdp.exe.pdf", "invoicefdp.exe.pdf"),
+                            ("a\r\nSet-Cookie: x.pdf", "aSet-Cookie: x.pdf"), ("\u200b.pdf", "document.pdf"), ("x" * 300 + ".pdf", "x" * 116 + ".pdf")):
+            self.assertEqual(display_name(name, ".pdf"), shown)
+        response = self.document("報告.pdf", b"%PDF-1")
+        self.assertEqual(response.data["file"]["name"], "報告.pdf")
+        header = Client().get(response.data["file"]["url"])["Content-Disposition"]
+        self.assertTrue(header.startswith("attachment; filename*=utf-8''"), header)
+
+    def test_voice_messages(self):
+        for data, extension, kind in ((WEBM, "webm", "audio/webm"), (MP4, "m4a", "audio/mp4")):
+            response = self.voice(data)
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(response.data["audio"]["seconds"], 7)
+            self.assertIsNone(response.data["file"])
+            self.assertTrue(response.data["audio"]["url"].endswith(extension))
+            played = Client().get(response.data["audio"]["url"])
+            self.assertEqual(played["Content-Type"], kind)
+            self.assertNotIn("attachment", played["Content-Disposition"])
+            played.close()
+        for data, seconds in ((b"<script>", 5), (b"RIFF1234WAVE", 5), (WEBM, 0), (WEBM, 301), (WEBM, "x"), (WEBM, ""), (WEBM, "-3")):
+            self.assertEqual(self.voice(data, seconds).status_code, 400)
+
+    def test_size_limits_and_one_attachment(self):
+        with patch("chat.views.MAX_DOCUMENT_SIZE", 10), patch("chat.views.MAX_VOICE_SIZE", 10):
+            self.assertIn("20 MB", self.document("a.pdf", b"%PDF-1.7 long").data["error"])
+            self.assertIn("10 MB", self.voice().data["error"])
+        both = self.document("a.pdf", b"%PDF-1", audio=SimpleUploadedFile("v", WEBM), audio_seconds=3)
+        self.assertEqual(both.status_code, 400)
+
+    def test_retry_keeps_one_copy(self):
+        client_id = str(uuid.uuid4())
+        first, again = (self.document("a.pdf", b"%PDF-1", client_id=client_id) for _ in range(2))
+        self.assertEqual((first.status_code, again.status_code), (201, 200))
+        self.assertEqual(first.data["id"], again.data["id"])
+        self.assertEqual(len(os.listdir(os.path.join(settings.MEDIA_ROOT, "chat_files"))), 1)
+
+    def test_customer_limits(self):
+        self.assertEqual([self.document("a.pdf", b"%PDF-1", self.customer).status_code for _ in range(6)], [201] * 5 + [429])
+        self.assertEqual([self.voice(user=self.customer).status_code for _ in range(11)], [201] * 10 + [429])
+        self.assertEqual(self.send(self.customer, text="still fine").status_code, 201)
+        self.assertEqual({self.document("a.pdf", b"%PDF-1").status_code for _ in range(8)}, {201}) # support
+
+    def test_previews_name_the_kind(self):
+        from .views import conversation_data, with_last_message
+        from .models import Conversation
+        document = self.document("a.pdf", b"%PDF-1")
+        reply = self.send(text="see", reply_to=document.data["id"])
+        self.assertEqual(reply.data["reply"]["kind"], "document")
+        self.voice()
+        for chat in (with_last_message(Conversation.objects.all())[0], Conversation.objects.get()):
+            self.assertEqual((conversation_data(chat)["last"], conversation_data(chat)["last_kind"]), ("", "voice"))
+
+    def test_files_go_with_their_message_and_count_as_used(self):
+        from .files import orphan_files
+        from .models import Message
+        self.document("a.pdf", b"%PDF-1")
+        message = Message.objects.get()
+        path, old = message.file.path, time.time() - 2 * 86400
+        os.utime(path, (old, old))
+        self.assertEqual(orphan_files(), [])
+        with open(os.path.join(os.path.dirname(path), "lost.pdf"), "w") as lost:
+            lost.write("x")
+        os.utime(lost.name, (old, old))
+        self.assertEqual(orphan_files(), ["chat_files/lost.pdf"])
+        with self.captureOnCommitCallbacks(execute=True):
+            message.delete()
+        self.assertFalse(os.path.exists(path))

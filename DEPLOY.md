@@ -67,7 +67,7 @@ Without `VAPID_*`, push notifications silently stay off — the rest of the app 
 ```bash
 python manage.py migrate
 python manage.py collectstatic --noinput   # → staticfiles/ (admin assets)
-install -d -m 755 media/chat_images       # writable by the service user
+install -d -m 755 media/chat_images media/chat_files   # writable by the service user
 python manage.py createsuperuser           # first support admin
 ```
 
@@ -121,7 +121,7 @@ scp -r dist/* user@server:/var/www/chatsupport/
 - [ ] `DEBUG=False`, real `SECRET_KEY`, tight `ALLOWED_HOSTS`/`CORS_ALLOWED_ORIGINS`/`CSRF_TRUSTED_ORIGINS`
 - [ ] `DB_*` set (Postgres, not SQLite), `REDIS_URL` set
 - [ ] `sudo systemctl status chatsupport` → active; `journalctl -u chatsupport -f` for logs
-- [ ] `media/chat_images/` is writable by the service user; send an image and confirm it shows for both sides
+- [ ] `media/chat_images/` and `media/chat_files/` are writable by the service user; send an image and confirm it shows for both sides
 - [ ] `.env` has `MEDIA_ACCEL_PREFIX=/protected-media/`, matching the `internal` location in Nginx; `/media/chat_images/<file>` returns 404
 - [ ] `manage.py orphan_files` lists nothing unexpected; then set `REMOVE_ORPHAN_FILES=True` so the daily cleanup removes leftovers
 - [ ] `curl https://chat.example.com/admin/` → 200/302; site loads; WS connects (DevTools → Network → WS)

@@ -2,7 +2,7 @@
 
 Company logos are not handled here; they are public and stay under /media/."""
 import logging
-import mimetypes
+import os
 import time
 from datetime import timedelta
 from functools import partial
@@ -15,14 +15,17 @@ from django.db import transaction
 from django.http import FileResponse, HttpResponse, HttpResponseForbidden, HttpResponseNotFound
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
+from django.utils.http import content_disposition_header
 from django.views.decorators.http import require_safe
 
 logger = logging.getLogger(__name__)
 
-FOLDER = "chat_images"
+FOLDERS = ("chat_images", "chat_files")
 DAY = 24 * 60 * 60
 ORPHAN_AGE = timedelta(days=1) # an upload may be on disk shortly before its message is saved
-SHOWN_IN_PAGE = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+# What a page may show or play. Everything else, documents included, only downloads.
+SHOWN_IN_PAGE = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+                 ".webp": "image/webp", ".webm": "audio/webm", ".m4a": "audio/mp4"}
 
 
 def _signature(name, expires):
@@ -51,16 +54,17 @@ def chat_file(request, expires, signature, name):
     if expires <= time.time() or not constant_time_compare(signature, _signature(name, expires)):
         return HttpResponseForbidden("This link has expired.")
     # Older uploads were not checked, so go by what the extension may safely be.
-    kind = mimetypes.guess_type(name)[0]
-    safe = kind in SHOWN_IN_PAGE
+    kind = SHOWN_IN_PAGE.get(os.path.splitext(name)[1].lower())
     headers = {
-        "Content-Type": kind if safe else "application/octet-stream",
+        "Content-Type": kind or "application/octet-stream",
         "Cache-Control": f"private, max-age={int(expires - time.time())}",
         "Content-Security-Policy": "default-src 'none'; sandbox",
         "X-Content-Type-Options": "nosniff",
     }
-    if not safe:
-        headers["Content-Disposition"] = "attachment"
+    if not kind:
+        from .models import Message
+        shown_name = Message.objects.filter(file=name).values_list("file_name", flat=True).first()
+        headers["Content-Disposition"] = content_disposition_header(True, shown_name) or "attachment"
     if settings.MEDIA_ACCEL_PREFIX: # Nginx sends the file
         return HttpResponse(headers={**headers, "X-Accel-Redirect": settings.MEDIA_ACCEL_PREFIX + quote(name)})
     try:
@@ -82,18 +86,21 @@ def remove_file(name):
 def message_deleted(sender, instance, **kwargs):
     """However a message goes (cleanup, support, a deleted account, Django admin),
     its file goes too, but only once the deletion is final."""
-    if instance.image:
-        transaction.on_commit(partial(remove_file, instance.image.name))
+    for stored in (instance.image, instance.file):
+        if stored:
+            transaction.on_commit(partial(remove_file, stored.name))
 
 
 def orphan_files():
     """Chat files that no message refers to, ignoring recent ones."""
     from .models import Message
     storage = chat_storage()
-    try:
-        found = [f"{FOLDER}/{name}" for name in storage.listdir(FOLDER)[1] if not name.startswith(".")]
-    except FileNotFoundError:
-        return []
+    found = []
+    for folder in FOLDERS:
+        try:
+            found += [f"{folder}/{name}" for name in storage.listdir(folder)[1] if not name.startswith(".")]
+        except FileNotFoundError: # nothing uploaded yet
+            pass
     limit = timezone.now() - ORPHAN_AGE
     old = []
     for name in found:
@@ -103,7 +110,8 @@ def orphan_files():
         except FileNotFoundError: # removed since listing
             pass
     # Read after listing the files, so a message saved meanwhile counts.
-    used = set(Message.objects.exclude(image="").values_list("image", flat=True))
+    used = {name for field in ("image", "file")
+            for name in Message.objects.exclude(**{field: ""}).values_list(field, flat=True)}
     return [name for name in old if name not in used]
 
 

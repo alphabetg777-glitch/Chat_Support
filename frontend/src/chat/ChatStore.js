@@ -1,4 +1,5 @@
 import { api, upload } from "../api";
+import { linkOf } from "./attachments";
 import { createChatSocket } from "./chatSocket";
 import { compressImage } from "./compressImage";
 import {
@@ -38,7 +39,7 @@ export class ChatStore {
     supportOnline: false,
     pins: {},      // conversation id -> pinned messages, newest pin first
     focus: null,   // { conversation, id }: a message to scroll to
-    typing: {},    // conversation id -> true while the other side types
+    typing: {},    // conversation id -> "typing" or "recording" (a voice note)
     status: "connecting",
     activeId: null,
     loadError: "",
@@ -50,8 +51,8 @@ export class ChatStore {
   #loadingNewer = new Set();
   #pinRequests = new Map();  // conversation id -> latest request, so an old answer is ignored
   #latestFromSupport = new Map(); // conversation id -> newest message id, shown or not
-  #failedImages = new Set(); // photo links that did not load
-  #imageRefresh = Promise.resolve();
+  #failedLinks = new Set();  // file links that did not load
+  #linkRefresh = Promise.resolve();
   #deleted = new Set();      // so a slow fetch can't bring a deleted message back
   #events = 0;               // counts live conversation updates...
   #chatEvent = new Map();    // ...and remembers the last one per conversation
@@ -60,7 +61,7 @@ export class ChatStore {
   #receipts = { delivered: 0, seen: 0 }; // newest ids reported on this connection
   #receiptTimer;
   #typingTimers = new Map();
-  #typingSent = { conversation: null, at: 0 };
+  #typingSent = { conversation: null, at: 0, recording: false };
   #listed = false;
   #stopped = true;
 
@@ -229,25 +230,27 @@ export class ChatStore {
     }
   };
 
-  // Links to photos expire after a day or two, which a tab left open can outlive.
+  // Links to files expire after a day or two, which a tab left open can outlive.
   // Fetches new ones for this message and those before it; once per link.
-  refreshImage = (conversation, id, url) => {
-    if (this.#failedImages.has(url)) return;
-    this.#failedImages.add(url);
-    this.#imageRefresh = this.#imageRefresh.then(async () => {
-      const shown = this.state.threads[conversation]?.items.find((m) => m.id === id);
-      if (shown?.image !== url) return; // an earlier refresh covered it
+  // Resolves to the message's current link.
+  refreshLink = (conversation, id, url) => {
+    const current = () => linkOf(this.state.threads[conversation]?.items.find((m) => m.id === id) || {});
+    if (this.#failedLinks.has(url)) return this.#linkRefresh.then(current);
+    this.#failedLinks.add(url);
+    this.#linkRefresh = this.#linkRefresh.then(async () => {
+      if (current() !== url) return; // an earlier refresh covered it
       try {
         const page = await this.#get(`conversations/${conversation}/messages/?limit=${PAGE_SIZE}&before=${id + 1}`);
-        const images = new Map(page.map((m) => [m.id, m.image]));
+        const fresh = new Map(page.map(({ id, image, file, audio }) => [id, { image, file, audio }]));
         const thread = this.state.threads[conversation];
         this.#setThread(conversation, {
-          ...thread, items: thread.items.map((m) => (images.has(m.id) ? { ...m, image: images.get(m.id) } : m)),
+          ...thread, items: thread.items.map((m) => ({ ...m, ...fresh.get(m.id) })),
         });
       } catch {
-        this.#failedImages.delete(url); // offline, perhaps: allow another try
+        this.#failedLinks.delete(url); // offline, perhaps: allow another try
       }
     });
+    return this.#linkRefresh.then(current);
   };
 
   clearFocus = () => this.#set({ focus: null });
@@ -318,15 +321,16 @@ export class ChatStore {
 
   /* ---- typing ---- */
 
-  // Called on every keystroke with whether there is unsent text.
-  setTyping = (on) => {
+  // Called on every keystroke with whether there is unsent text, and regularly
+  // while recording a voice note.
+  setTyping = (on, recording = false) => {
     const conversation = this.state.activeId;
     const sent = this.#typingSent;
     if (on) {
-      if (sent.conversation === conversation && Date.now() - sent.at < TYPING_REPEAT) return;
+      if (sent.conversation === conversation && sent.recording === recording && Date.now() - sent.at < TYPING_REPEAT) return;
       this.stopTyping(conversation);
-      this.socket.send({ typing: { conversation, on: true } });
-      this.#typingSent = { conversation, at: Date.now() };
+      this.socket.send({ typing: { conversation, on: true, ...(recording && { recording }) } });
+      this.#typingSent = { conversation, at: Date.now(), recording };
     } else {
       this.stopTyping();
     }
@@ -337,14 +341,15 @@ export class ChatStore {
     const { conversation } = this.#typingSent;
     if (!conversation || conversation === except) return;
     this.socket.send({ typing: { conversation, on: false } });
-    this.#typingSent = { conversation: null, at: 0 };
+    this.#typingSent = { conversation: null, at: 0, recording: false };
   };
 
+  // `on` is false, "typing" or "recording".
   #setTheirTyping(conversation, on) {
     clearTimeout(this.#typingTimers.get(conversation));
     this.#typingTimers.delete(conversation);
     if (on) this.#typingTimers.set(conversation, setTimeout(() => this.#setTheirTyping(conversation, false), TYPING_EXPIRES));
-    if (!!this.state.typing[conversation] !== on) this.#set({ typing: { ...this.state.typing, [conversation]: on } });
+    if ((this.state.typing[conversation] || false) !== on) this.#set({ typing: { ...this.state.typing, [conversation]: on } });
   }
 
   /* ---- live updates ---- */
@@ -361,7 +366,7 @@ export class ChatStore {
 
   #receive(data) {
     if (data.presence) return this.#presence(data.presence);
-    if (data.typing) return this.#setTheirTyping(data.typing.conversation, data.typing.on);
+    if (data.typing) return this.#setTheirTyping(data.typing.conversation, data.typing.on && (data.typing.recording ? "recording" : "typing"));
     if (data.receipt) {
       const thread = this.state.threads[data.receipt.conversation];
       if (thread) this.#setThread(data.receipt.conversation, applyReceipt(thread, data.receipt));
@@ -447,20 +452,30 @@ export class ChatStore {
   /* ---- sending ---- */
 
   // Shows the message at once; delivery happens in the background, in order.
-  send = (text, file, replyTo) => {
+  // `attachment` is { kind: "photo" | "document" | "voice", file, seconds }.
+  send = (text, attachment, replyTo) => {
     this.stopTyping();
     if (this.state.threads[this.state.activeId]?.hasNewer) this.goLive();
     const clientId = newId();
     const conversation = this.state.activeId;
     this.#set({ outbox: [...this.state.outbox, {
-      id: clientId, client_id: clientId, conversation, text, file,
-      image: file ? URL.createObjectURL(file) : null,
+      id: clientId, client_id: clientId, conversation, text, attachment,
+      ...this.#localCopy(attachment),
       reply: replyTo ? quoteFrom(replyTo) : null,
       from_admin: this.user.is_admin, created: new Date().toISOString(),
       pending: "sending", progress: null, offline: false,
     }] });
     this.#deliver(conversation);
   };
+
+  // What to show until the server has the file.
+  #localCopy({ kind, file, seconds } = {}) {
+    return {
+      image: kind === "photo" ? URL.createObjectURL(file) : null,
+      audio: kind === "voice" ? { url: URL.createObjectURL(file), seconds } : null,
+      file: kind === "document" ? { url: null, name: file.name, size: file.size } : null,
+    };
+  }
 
   retry = (clientId) => {
     const entry = this.state.outbox.find((m) => m.client_id === clientId);
@@ -500,15 +515,18 @@ export class ChatStore {
   }
 
   // Safe to repeat: the server recognises client_id and returns the first copy.
-  async #post({ conversation, client_id, text, file, reply }) {
+  async #post({ conversation, client_id, text, attachment, reply }) {
     const path = `conversations/${conversation}/messages/`;
     const token = this.user.token;
-    if (!file) return api(path, { token, method: "POST", body: { text, client_id, reply_to: reply?.id }, timeout: SEND_TIMEOUT });
+    if (!attachment) return api(path, { token, method: "POST", body: { text, client_id, reply_to: reply?.id }, timeout: SEND_TIMEOUT });
     const form = new FormData();
     if (text) form.append("text", text);
     form.append("client_id", client_id);
     if (reply) form.append("reply_to", reply.id);
-    form.append("image", await compressImage(file));
+    const { kind, file, seconds } = attachment;
+    if (kind === "photo") form.append("image", await compressImage(file));
+    else form.append(kind === "voice" ? "audio" : "file", file);
+    if (kind === "voice") form.append("audio_seconds", seconds);
     return upload(path, {
       token, form, timeout: UPLOAD_TIMEOUT,
       onProgress: (progress) => this.#patchOutbox((m) => m.client_id === client_id, { progress }),
@@ -524,7 +542,7 @@ export class ChatStore {
     const done = this.state.outbox.filter((m) => clientIds.has(m.client_id));
     if (!done.length) return;
     this.#set({ outbox: this.state.outbox.filter((m) => !clientIds.has(m.client_id)) });
-    done.forEach((m) => m.image && URL.revokeObjectURL(m.image));
+    done.forEach((m) => [m.image, m.audio?.url].forEach((url) => url && URL.revokeObjectURL(url)));
   }
 
   /* ---- reactions, pins, saved messages; errors are the caller's to show ---- */

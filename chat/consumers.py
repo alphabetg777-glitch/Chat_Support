@@ -121,9 +121,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             return
         # Only to the other side, and without saying which agent is typing.
         group = f"user_{customer}" if self.user.is_staff else "admins"
-        await self.channel_layer.group_send(group, { "type" : "chat.update", "data" : {
-            "typing" : { "conversation" : conversation, "on" : bool(data.get("on")) },
-        }})
+        typing = { "conversation" : conversation, "on" : bool(data.get("on")) }
+        if data.get("recording"): # a voice note rather than text
+            typing["recording"] = True
+        await self.channel_layer.group_send(group, { "type" : "chat.update", "data" : { "typing" : typing }})
 
     async def _broadcast_presence(self, user, online):
         await self.channel_layer.group_send("admins", { "type" : "chat.update", "data" : {

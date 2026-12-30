@@ -35,10 +35,13 @@ from channels.layers import get_channel_layer
 from PIL import Image
 from pywebpush import WebPushException, webpush
 
-from .auth import (AuthThrottle, DailyImageThrottle, ImageThrottle, MessageThrottle,
+from .auth import (AuthThrottle, DailyDocumentThrottle, DailyImageThrottle, DailyVoiceThrottle,
+                   DocumentThrottle, ImageThrottle, MessageThrottle, VoiceThrottle,
                    record_failure, start_session, too_many_failures)
 from .files import check_orphan_files
 from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
+from .uploads import (MAX_DOCUMENT_SIZE, MAX_VOICE_SIZE, display_name, document_extension,
+                      voice_extension, voice_seconds)
 
 logger = logging.getLogger(__name__)
 
@@ -149,11 +152,15 @@ def message_data(m, viewer=None):
     to both sides, so no receipts, and quotes by id only (an agent may have
     removed the quoted message from their view)."""
     data = { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
-             "image" : m.image.url if m.image else None,
+             "image" : m.image.url if m.image else None, "file" : None, "audio" : None,
              "edited" : m.edited, "from_admin" : m.sender.is_staff,
              "created" : m.created.isoformat(),
              "client_id" : str(m.client_id) if m.client_id else None,
              "pinned" : bool(m.pinned_at), "reply" : None }
+    if m.file and m.audio_seconds:
+        data["audio"] = { "url" : m.file.url, "seconds" : m.audio_seconds }
+    elif m.file:
+        data["file"] = { "url" : m.file.url, "name" : m.file_name, "size" : m.file_size }
     if m.is_reply:
         data["reply"] = quote_data(m, viewer) if viewer else { "id" : m.reply_to_id }
     if viewer and viewer.is_staff and m.sender.is_staff:
@@ -163,6 +170,13 @@ def message_data(m, viewer=None):
         data["reactions"] = reactions_data(m, viewer.is_staff)
         data["saved"] = m.saved_by_viewer
     return data
+
+def attachment_kind(image, file, audio_seconds):
+    if image:
+        return "photo"
+    if file:
+        return "voice" if audio_seconds else "document"
+    return None
 
 def reactions_data(m, for_staff):
     """[{emoji, count, user_ids}]. Customers get counts, but not the ids of
@@ -198,7 +212,8 @@ def quote_data(m, viewer):
     if hidden:
         return { "id" : None }
     return { "id" : quoted.id, "text" : quoted.text[:QUOTE_LENGTH],
-             "has_image" : bool(quoted.image), "from_admin" : quoted.sender.is_staff }
+             "has_image" : bool(quoted.image), # for pages opened before "kind" existed
+             "kind" : attachment_kind(quoted.image, quoted.file, quoted.audio_seconds), "from_admin" : quoted.sender.is_staff }
 
 def with_last_message(chats):
     """Fetch each conversation's customer and newest message in the same query."""
@@ -206,6 +221,9 @@ def with_last_message(chats):
     return chats.select_related("customer").annotate(
         last_id=Subquery(newest.values("id")[:1]),
         last_text=Subquery(newest.values("text")[:1]),
+        last_image=Subquery(newest.values("image")[:1]),
+        last_file=Subquery(newest.values("file")[:1]),
+        last_audio_seconds=Subquery(newest.values("audio_seconds")[:1]),
         last_from_admin=Subquery(newest.values("sender__is_staff")[:1]))
 
 def conversation_data(c, last=None):
@@ -213,11 +231,13 @@ def conversation_data(c, last=None):
     from with_last_message() carry it themselves."""
     if last is None and hasattr(c, "last_id"):
         last_id, text, from_admin = c.last_id, c.last_text, c.last_from_admin
+        kind = attachment_kind(c.last_image, c.last_file, c.last_audio_seconds)
     else:
         last = last or c.messages.select_related("sender").last()
         last_id, text, from_admin = (last.id, last.text, last.sender.is_staff) if last else (None, "", None)
+        kind = attachment_kind(last.image, last.file, last.audio_seconds) if last else None
     return { "id" : c.id, "customer" : c.customer.username, "customer_id" : c.customer_id,
-             "is_open" : c.is_open, "last" : text or "",
+             "is_open" : c.is_open, "last" : text or "", "last_kind" : kind,
              "last_id" : last_id, "last_from_admin" : from_admin }
 
 def broadcast_data(chat, data):
@@ -494,7 +514,8 @@ def already_sent(sender, client_id, chat):
 
 
 @api_view(["GET", "POST"])
-@throttle_classes([MessageThrottle, ImageThrottle, DailyImageThrottle])
+@throttle_classes([MessageThrottle, ImageThrottle, DailyImageThrottle, DocumentThrottle, DailyDocumentThrottle,
+                   VoiceThrottle, DailyVoiceThrottle])
 def messages(request, pk):
     # Admin can open any chat, customers only their own
     chats = Conversation.objects.select_related("customer")
@@ -506,7 +527,7 @@ def messages(request, pk):
         return message_history(request, chat)
 
     text = str(request.data.get("text", "")).strip()
-    image = request.FILES.get("image")
+    image, document, voice = (request.FILES.get(name) for name in ("image", "file", "audio"))
     client_id = request.data.get("client_id") or None
     if client_id:
         try:
@@ -517,8 +538,12 @@ def messages(request, pk):
             return sent
     if len(text) > 2000:
         return Response({ "error" : "A  message can have up to 2000 characters." }, status=400)
-    if not text and not image:
-        return Response({ "error" : "Send a message or attach an image." }, status=400)
+    attached = [f for f in (image, document, voice) if f]
+    if not text and not attached:
+        # An empty file counts as none
+        return Response({ "error" : "That file is empty." if request.FILES else "Send a message or attach a file." }, status=400)
+    if len(attached) > 1:
+        return Response({ "error" : "Send one attachment at a time." }, status=400)
     quoted = None
     if request.data.get("reply_to"):
         reply_to = str(request.data["reply_to"])
@@ -535,8 +560,27 @@ def messages(request, pk):
             return Response({ "error" : "Only JPEG, PNG, GIF and WebP images are allowed." }, status=400)
         # Never keep the uploaded name: its extension decides how browsers treat the file.
         image.name = f"{uuid.uuid4().hex}.{extension}"
+    file_name, seconds = "", None
+    if document:
+        if document.size > MAX_DOCUMENT_SIZE:
+            return Response({ "error" : "Documents can be up to 20 MB." }, status=400)
+        extension = document_extension(document)
+        if not extension:
+            return Response({ "error" : "Only PDF, TXT, CSV, DOCX and XLSX files without macros are allowed." }, status=400)
+        file_name = display_name(document.name, extension)
+        document.name = uuid.uuid4().hex + extension
+    if voice:
+        if voice.size > MAX_VOICE_SIZE:
+            return Response({ "error" : "Voice messages can be up to 10 MB." }, status=400)
+        extension = voice_extension(voice)
+        seconds = voice_seconds(request.data.get("audio_seconds"))
+        if not extension or not seconds:
+            return Response({ "error" : "That voice message can't be used. It can be up to 5 minutes long." }, status=400)
+        voice.name = uuid.uuid4().hex + extension
+    file = document or voice
     message = Message(conversation=chat, sender=request.user, text=text,
-                      image=image if image else "", client_id=client_id,
+                      image=image or "", file=file or "", file_name=file_name,
+                      file_size=file.size if file else 0, audio_seconds=seconds, client_id=client_id,
                       reply_to=quoted, is_reply=bool(quoted))
     changed = ["updated"]
     chat.updated = timezone.now()
@@ -549,8 +593,9 @@ def messages(request, pk):
             chat.save(update_fields=changed)
     except IntegrityError:
         # The same send arrived twice at once and the other copy won.
-        if message.image:
-            message.image.delete(save=False)
+        for stored in (message.image, message.file):
+            if stored:
+                stored.delete(save=False)
         sent = already_sent(request.user, client_id, chat) if client_id else None
         if not sent:
             raise

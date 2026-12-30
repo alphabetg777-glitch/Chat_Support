@@ -1,21 +1,43 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { formatDuration, formatSize } from "../chat/attachments";
+import { MAX_SECONDS, canRecord, useVoiceRecorder } from "../chat/useVoiceRecorder";
 import MessageQuote from "./MessageQuote";
 import { useToast } from "./Toast";
 
-const MAX_IMAGE_SIZE = 20 * 1024 * 1024;
+const MAX_FILE_SIZE = 20 * 1024 * 1024;
+const DOCUMENT_TYPES = ".pdf,.txt,.csv,.docx,.xlsx";
+const RECORDING_REPEAT = 2_500; // how often we say we are still recording
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 // Separate from the message list so typing doesn't re-render the conversation.
-export default function Composer({ conversationId, drafts, onSend, replyTo, onCancelReply, onTyping, onStopTyping }) {
+export default function Composer({ conversationId, drafts, onSend, replyTo, onCancelReply, onTyping, onStopTyping, onScreen }) {
   const [draft, setDraft] = useState(drafts.get(conversationId) || "");
-  const [image, setImage] = useState(null); // { file, url }
+  const [attachment, setAttachment] = useState(null); // { kind, file, url }; url for photos only
   const boxRef = useRef(null);
-  const fileRef = useRef(null);
+  const imageRef = useRef(null);
+  const sentAt = useRef(0);
+  const documentRef = useRef(null);
   const toast = useToast();
+  const voice = useVoiceRecorder(useCallback((message) => toast(message, "error"), [toast]));
 
   useEffect(() => () => {
-    if (image) URL.revokeObjectURL(image.url);
-  }, [image]);
+    if (attachment?.url) URL.revokeObjectURL(attachment.url);
+  }, [attachment]);
+
+  // Never leave the microphone on in a minimized chat.
+  const { pause } = voice;
+  useEffect(() => {
+    if (!onScreen) pause();
+  }, [onScreen, pause]);
+
+  const recording = voice.state === "recording";
+  useEffect(() => {
+    if (!recording) return;
+    const tell = () => onTyping(true, true);
+    tell();
+    const timer = setInterval(tell, RECORDING_REPEAT);
+    return () => { clearInterval(timer); onStopTyping(); };
+  }, [recording, onTyping, onStopTyping]);
 
   // Leaving this conversation, or the page.
   useEffect(() => () => onStopTyping(), [onStopTyping]);
@@ -33,27 +55,39 @@ export default function Composer({ conversationId, drafts, onSend, replyTo, onCa
   function submit(e) {
     e?.preventDefault();
     const text = draft.trim();
-    if (!text && !image) return;
-    onSend(text, image?.file, replyTo?.message);
+    if (!text && !attachment) return;
+    onSend(text, attachment ? { kind: attachment.kind, file: attachment.file } : undefined, replyTo?.message);
     onCancelReply();
+    sentAt.current = Date.now();
     change("");
-    setImage(null);
+    setAttachment(null);
     boxRef.current.style.height = "auto";
   }
 
-  function pick(e) {
+  // The microphone takes the place of the send button, so a double tap on
+  // "send" must not start recording.
+  function record() {
+    if (Date.now() - sentAt.current > 700) voice.start();
+  }
+
+  async function sendVoice() {
+    const recorded = await voice.finish();
+    if (!recorded) return;
+    onSend("", { kind: "voice", ...recorded }, replyTo?.message);
+    onCancelReply();
+  }
+
+  function pick(e, kind) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (!IMAGE_TYPES.has(file.type)) {
-      toast("Only JPEG, PNG, GIF and WebP images are allowed.", "error");
-      return;
+    if (kind === "photo" && !IMAGE_TYPES.has(file.type)) return toast("Only JPEG, PNG, GIF and WebP images are allowed.", "error");
+    if (kind === "document" && !DOCUMENT_TYPES.split(",").some((type) => file.name.toLowerCase().endsWith(type))) {
+      return toast("Only PDF, TXT, CSV, DOCX and XLSX files are allowed.", "error");
     }
-    if (file.size > MAX_IMAGE_SIZE) {
-      toast("Images can be up to 20 MB.", "error");
-      return;
-    }
-    setImage({ file, url: URL.createObjectURL(file) });
+    if (!file.size) return toast("That file is empty.", "error");
+    if (file.size > MAX_FILE_SIZE) return toast("Files can be up to 20 MB.", "error");
+    setAttachment({ kind, file, url: kind === "photo" ? URL.createObjectURL(file) : null });
   }
 
   function onKeyDown(e) {
@@ -84,17 +118,32 @@ export default function Composer({ conversationId, drafts, onSend, replyTo, onCa
         </div>
       )}
 
-      {image && (
+      {attachment && (
         <div className="attach-preview">
-          <img src={image.url} alt="to send" />
-          <span>{image.file.name}</span>
-          <button className="icon-btn" onClick={() => setImage(null)} aria-label="Remove">✕</button>
+          {attachment.url ? <img src={attachment.url} alt="to send" /> : <i aria-hidden="true">📄</i>}
+          <span>{attachment.file.name}</span>
+          {!attachment.url && <small>{formatSize(attachment.file.size)}</small>}
+          <button className="icon-btn" onClick={() => setAttachment(null)} aria-label="Remove">✕</button>
         </div>
       )}
 
-      <form className="composer" onSubmit={submit} onKeyDown={onEscape}>
-        <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden onChange={pick} />
-        <button type="button" className="attach" onClick={() => fileRef.current?.click()} aria-label="Attach image">🖼️</button>
+      {voice.state !== "idle" && (
+        <div className="composer recorder">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={voice.cancel}>Cancel</button>
+          <span className="recorder-status">
+            {recording && <i className="recorder-dot" aria-hidden="true" />}
+            <span role="status">{{ starting: "Waiting for the microphone…", recording: "Recording", ready: "Ready to send" }[voice.state]}</span>
+            {voice.state !== "starting" && <span>{formatDuration(voice.seconds)} / {formatDuration(MAX_SECONDS)}</span>}
+          </span>
+          <button type="button" className="send" onClick={sendVoice} disabled={voice.state === "starting"} aria-label="Send voice message">➤</button>
+        </div>
+      )}
+
+      <form className="composer" onSubmit={submit} onKeyDown={onEscape} hidden={voice.state !== "idle"}>
+        <input ref={imageRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" hidden onChange={(e) => pick(e, "photo")} />
+        <button type="button" className="attach" onClick={() => imageRef.current?.click()} aria-label="Attach image" title="Photo">🖼️</button>
+        <input ref={documentRef} type="file" accept={DOCUMENT_TYPES} hidden onChange={(e) => pick(e, "document")} />
+        <button type="button" className="attach" onClick={() => documentRef.current?.click()} aria-label="Attach document" title="Document">📎</button>
         <textarea
           ref={boxRef}
           rows={1}
@@ -105,7 +154,9 @@ export default function Composer({ conversationId, drafts, onSend, replyTo, onCa
           maxLength={2000}
         />
         {draft.length > 1800 && <span className="count">{2000 - draft.length}</span>}
-        <button className="send" disabled={!draft.trim() && !image} aria-label="Send">➤</button>
+        {!draft.trim() && !attachment && canRecord()
+          ? <button type="button" className="send" onClick={record} aria-label="Record voice message" title="Voice message">🎤</button>
+          : <button className="send" disabled={!draft.trim() && !attachment} aria-label="Send">➤</button>}
       </form>
     </>
   );

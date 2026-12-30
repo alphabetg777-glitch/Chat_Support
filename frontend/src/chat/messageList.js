@@ -1,3 +1,5 @@
+import { kindOf } from "./attachments";
+
 // Pure helpers for one conversation's messages, always sorted by id.
 
 export const PAGE_SIZE = 50;
@@ -103,7 +105,7 @@ export function applyReceipt(thread, { kind, up_to, at }) {
   }) };
 }
 
-export const quoteFrom = (m) => ({ id: m.id, text: m.text, has_image: !!m.image, from_admin: m.from_admin });
+export const quoteFrom = (m) => ({ id: m.id, text: m.text, kind: kindOf(m), from_admin: m.from_admin });
 
 // Saved messages followed by the ones still being sent.
 export function visibleMessages(thread, outbox, conversation) {

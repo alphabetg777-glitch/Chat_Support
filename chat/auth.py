@@ -130,3 +130,25 @@ class ImageThrottle(MessageThrottle):
 
 class DailyImageThrottle(ImageThrottle):
     scope = "image_daily"
+
+
+class DocumentThrottle(MessageThrottle):
+    scope = "document"
+
+    def applies(self, request):
+        return super().applies(request) and "file" in request.FILES
+
+
+class DailyDocumentThrottle(DocumentThrottle):
+    scope = "document_daily"
+
+
+class VoiceThrottle(MessageThrottle):
+    scope = "voice"
+
+    def applies(self, request):
+        return super().applies(request) and "audio" in request.FILES
+
+
+class DailyVoiceThrottle(VoiceThrottle):
+    scope = "voice_daily"

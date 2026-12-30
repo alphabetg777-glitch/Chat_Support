@@ -191,7 +191,10 @@ if REDIS_URL:
     CHANNEL_LAYERS = {
         "default" : {
             "BACKEND" : "channels_redis.core.RedisChannelLayer",
-            "CONFIG" : {"hosts" : [REDIS_URL]},
+            # channels-redis waits up to 5s for each message, and redis 8 also gives
+            # up on a read after 5s by default, which kills idle chat sockets.
+            # This timeout must stay above 5s.
+            "CONFIG" : {"hosts" : [{"address" : REDIS_URL, "socket_timeout" : 30}]},
         }
     }
 else:

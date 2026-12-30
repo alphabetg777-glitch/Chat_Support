@@ -26,8 +26,9 @@ class Message(models.Model):
 
 
 class CompanyConfig(models.Model):
-    """Singleton row — company name shown across the UI, editable via the admin."""
+    """Singleton row — company name and logo shown across the UI, editable via the admin."""
     company_name = models.CharField(max_length=120, default="Alphabet-777")
+    logo = models.ImageField(upload_to="branding/", blank=True)
 
     def save(self, *args, **kwargs):
         self.pk = 1

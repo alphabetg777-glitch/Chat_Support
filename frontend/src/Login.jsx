@@ -5,7 +5,7 @@ import OtpInput from "./components/OtpInput";
 
 const RESEND_SECONDS = 60;
 
-export default function Login({ onLogin, company = "Alphabet-777", initialMode = "login", onClose }) {
+export default function Login({ onLogin, company = "Alphabet-777", logo, initialMode = "login", onClose }) {
     const [mode, setMode] = useState(initialMode); // login | register | otp
     const [busy, setBusy] = useState(false);
     const [showPw, setShowPw] = useState(false);
@@ -89,8 +89,12 @@ export default function Login({ onLogin, company = "Alphabet-777", initialMode =
                 <button className="btn btn-ghost auth-back" onClick={onClose}>← Back to games</button>
             )}
             <aside className="auth-brand">
-                <h1 className="logo">{company}</h1>
-                <p className="tagline">
+                <div className="auth-brand-head">
+                    <img className="auth-logo" src={logo || "/logo.png"} alt="" />
+                    <h1 className="logo">{company}</h1>
+                </div>
+                <p className="tagline">Your Trusted Gaming Partner</p>
+                <p className="brand-foot">
                     Real-time customer support. Ask a question, get a live answer — no tickets, no waiting.
                 </p>
             </aside>

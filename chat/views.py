@@ -368,7 +368,11 @@ def admin_user_data(u):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def site_config(request):
-    return Response({ "company_name" : company_name() })
+    cfg = CompanyConfig.objects.first()
+    return Response({
+        "company_name" : cfg.company_name if cfg else "Alphabet-777",
+        "logo" : cfg.logo.url if cfg and cfg.logo else None,
+    })
 
 
 @api_view(["GET"])

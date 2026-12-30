@@ -9,7 +9,7 @@ import Modal from "./components/Modal";
 import PromoPopup from "./components/PromoPopup";
 import { pushSupported, getPushState, subscribePush, unsubscribePush } from "./push";
 
-export default function Dashboard({ user, company, onLogout, onShowAuth }) {
+export default function Dashboard({ user, company, logo, onLogout, onShowAuth }) {
   const [tab, setTab] = useState("chat");
   const [chatOpen, setChatOpen] = useState(false);
   const [pageVisible, setPageVisible] = useState(!document.hidden);
@@ -346,21 +346,25 @@ const GAMES = [
   return (
     <div className="app-shell">
       <header className="topbar">
-        <img className="logo-round" src="/icons/icon-192.png" alt="" />
+        <img className="logo-round" src={logo || "/logo.png"} alt="" />
         <span className="topbar-name">{company}</span>
         <div className="topbar-actions">
+          {installPrompt && (
+            <button className="btn btn-outline btn-sm" onClick={() => { installPrompt.prompt(); setInstallPrompt(null); }}>Install app</button>
+          )}
           {!user && (
             <button className="btn btn-primary btn-sm" onClick={() => onShowAuth("login")}>Sign in</button>
           )}
         </div>
       </header>
     <div className="dashboard">
+      {user && (
       <header className="dash-header">
         <div className="dash-brand">
-          {user && <Avatar name={user.username} size={38} />}
+          <Avatar name={user.username} size={38} />
           <div>
-            <h1>{user ? user.username : company}</h1>
-            <span className="role">{user ? (user.is_admin ? "Support admin" : "Customer") : "Guest"}</span>
+            <h1>{user.username}</h1>
+            <span className="role">{user.is_admin ? "Support admin" : "Customer"}</span>
           </div>
         </div>
         {user?.is_admin && (
@@ -370,10 +374,7 @@ const GAMES = [
           </nav>
         )}
         <div className="dash-actions">
-          {installPrompt && (
-            <button className="btn btn-outline btn-sm" onClick={() => { installPrompt.prompt(); setInstallPrompt(null); }}>Install app</button>
-          )}
-          {user && pushSupported && pushState !== "unsupported" && (
+          {pushSupported && pushState !== "unsupported" && (
             <button
               className={`btn btn-outline btn-sm push-toggle${pushState === "on" ? " on" : ""}`}
               onClick={togglePush}
@@ -383,9 +384,10 @@ const GAMES = [
               {pushState === "denied" ? "🔕" : "🔔"}
             </button>
           )}
-          {user && <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>}
+          <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
         </div>
       </header>
+      )}
 
       {!user?.is_admin && (
         <main className="customer-home">

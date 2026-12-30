@@ -8,12 +8,17 @@ export default function App() {
   const [user, setUser] = useState(() => JSON.parse(sessionStorage.getItem("user") || "null"));
   const [authView, setAuthView] = useState(null); // null | "login" | "register"
   const [company, setCompany] = useState("Alphabet-777");
+  const [logo, setLogo] = useState(null);
 
   useEffect(() => {
     api("config/")
       .then((c) => {
         setCompany(c.company_name);
         document.title = c.company_name;
+        if (c.logo) {
+          setLogo(c.logo);
+          document.querySelector('link[rel="icon"]')?.setAttribute("href", c.logo);
+        }
       })
       .catch(() => {});
   }, []);
@@ -28,8 +33,8 @@ export default function App() {
   return (
     <ToastProvider>
       {!user && authView
-        ? <Login onLogin={save} company={company} initialMode={authView} onClose={() => setAuthView(null)} />
-        : <Dashboard user={user} company={company} onLogout={() => save(null)} onShowAuth={setAuthView} />}
+        ? <Login onLogin={save} company={company} logo={logo} initialMode={authView} onClose={() => setAuthView(null)} />
+        : <Dashboard key={user ? user.id : "guest"} user={user} company={company} logo={logo} onLogout={() => save(null)} onShowAuth={setAuthView} />}
     </ToastProvider>
   );
 }

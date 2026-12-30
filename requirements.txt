@@ -35,4 +35,4 @@ channels-redis==4.3.0
 redis==8.2.1
 pywebpush==2.5.0
 py-vapid==1.9.6
-Pillow==12.1.0
+Pillow==13.0.0

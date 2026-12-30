@@ -17,7 +17,11 @@ export default function App() {
         document.title = c.company_name;
         if (c.logo) {
           setLogo(c.logo);
-          document.querySelector('link[rel="icon"]')?.setAttribute("href", c.logo);
+          const icon = document.querySelector('link[rel="icon"]');
+          if (icon) {
+            icon.setAttribute("href", c.logo);
+            icon.setAttribute("type", /\.jpe?g($|\?)/i.test(c.logo) ? "image/jpeg" : "image/png");
+          }
         }
       })
       .catch(() => {});
@@ -30,11 +34,17 @@ export default function App() {
     setAuthView(null);
   }
 
+  // Ends the session on the server too, so its token stops working.
+  function logout() {
+    if (user) api("logout/", { token: user.token, method: "POST" }).catch(() => {});
+    save(null);
+  }
+
   return (
     <ToastProvider>
       {!user && authView
         ? <Login onLogin={save} company={company} logo={logo} initialMode={authView} onClose={() => setAuthView(null)} />
-        : <Dashboard key={user ? user.id : "guest"} user={user} company={company} logo={logo} onLogout={() => save(null)} onShowAuth={setAuthView} />}
+        : <Dashboard key={user ? user.id : "guest"} user={user} company={company} logo={logo} onLogout={logout} onShowAuth={setAuthView} />}
     </ToastProvider>
   );
 }

@@ -58,6 +58,14 @@ class PushSubscription(models.Model):
     created = models.DateTimeField(auto_now_add=True)
 
 
+class LoginSession(models.Model):
+    """One sign-in on one device. See chat/auth.py."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="login_sessions")
+    token_hash = models.CharField(max_length=64, unique=True)
+    password_tag = models.CharField(max_length=128)
+    created = models.DateTimeField(default=timezone.now)
+
+
 class EmailOTP(models.Model):
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="email_otp")
     code_hash = models.CharField(max_length=64)

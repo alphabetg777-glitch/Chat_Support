@@ -1,11 +1,9 @@
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
-from rest_framework.authtoken.models import Token
 
-@database_sync_to_async
-def user_for(key):
-    token = Token.objects.select_related("user").filter(key=key).first()
-    return token.user if token and token.user.is_active else None
+from .auth import find_session
+
+session_for = database_sync_to_async(find_session)
 
 # In-memory presence — fine with the dev InMemoryChannelLayer (single process).
 # For production with channels-redis, move this to Redis.
@@ -15,6 +13,7 @@ VIEWING = {}          # user_id -> conversation_id currently open in their UI
 
 class ChatConsumer(AsyncJsonWebsocketConsumer):
     group = None
+    session_group = None
     user = None
 
     async def connect(self):
@@ -40,13 +39,15 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 except (TypeError, ValueError):
                     pass
             return
-        user = await user_for(str(content.get("token", "")))
+        session = await session_for(str(content.get("token", "")))
 
-        if not user:
+        if not session:
             await self.close(code=4001)
             return
 
-        self.user = user
+        self.user = user = session.user
+        self.session_group = f"session_{session.pk}"
+        await self.channel_layer.group_add(self.session_group, self.channel_name)
         self.group = "admins" if user.is_staff else f"user_{user.id}"
         await self.channel_layer.group_add(self.group, self.channel_name)
 
@@ -70,6 +71,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         if not self.group:
             return
         await self.channel_layer.group_discard(self.group, self.channel_name)
+        await self.channel_layer.group_discard(self.session_group, self.channel_name)
 
         remaining = ONLINE.get(self.user.id, 1) - 1
         if remaining > 0: # still online in another tab
@@ -93,6 +95,9 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             await self.channel_layer.group_send(f"user_{uid}", { "type" : "chat.update", "data" : {
                 "presence" : { "support_online" : online },
             }})
+
+    async def session_end(self, event):
+        await self.close(code=4001) # logged out
 
     async def chat_update(self, event):
         await self.send_json(event["data"])

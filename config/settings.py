@@ -49,7 +49,6 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'corsheaders',
     'rest_framework',
-    'rest_framework.authtoken',
     'channels',
     'chat',
 ]
@@ -116,6 +115,8 @@ else:
 
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
+
+AUTHENTICATION_BACKENDS = ["chat.auth.LimitedModelBackend"]
 
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -202,6 +203,15 @@ else:
         "default" : {"BACKEND" : "channels.layers.InMemoryChannelLayer"}
     }
 
+# Holds the rate limits. In memory, so they work without Redis; the default of
+# 300 entries would let an attacker push limits out by filling it.
+CACHES = {
+    "default" : {
+        "BACKEND" : "django.core.cache.backends.locmem.LocMemCache",
+        "OPTIONS" : {"MAX_ENTRIES" : 50_000},
+    }
+}
+
 CORS_ALLOWED_ORIGINS = [
     o.strip() for o in os.environ.get(
         "CORS_ALLOWED_ORIGINS", "http://localhost:5173").split(",") if o.strip()
@@ -216,9 +226,12 @@ VAPID_PUBLIC_KEY = os.environ.get("VAPID_PUBLIC_KEY", "")
 VAPID_CLAIMS_SUB = os.environ.get("VAPID_CLAIMS_SUB", "mailto:admin@example.com")
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES" : ["rest_framework.authentication.TokenAuthentication"],
+    "DEFAULT_AUTHENTICATION_CLASSES" : ["chat.auth.SessionTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES" : ["rest_framework.permissions.IsAuthenticated"],
-    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min"},
+    "DEFAULT_THROTTLE_RATES" : {"auth": "20/min", "message": "40/min", "image": "10/min", "image_daily": "60/day"},
+    # Nginx adds the real client address last in X-Forwarded-For. Anything before
+    # it was sent by the client and could be made up to dodge the limits.
+    "NUM_PROXIES" : 1,
 }
 
 

@@ -1,22 +1,27 @@
+import io
+import tempfile
 import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
+from PIL import Image
 
+from .auth import MAX_LOGIN_FAILURES, start_session
 from .consumers import VIEWING, ChatConsumer
 from .models import EmailOTP
 from .views import send_otp
 from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
 from django.test import TestCase, TransactionTestCase, override_settings
-from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from .models import PushSubscription
 
-SUB = {"endpoint": "https://push.example.com/sub/abc",
+SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/abc",
        "keys": {"p256dh": "k1", "auth": "k2"}}
 
 
@@ -25,7 +30,7 @@ class PushApiTests(TestCase):
         self.user = User.objects.create_user("cust", password="pw")
         self.client = APIClient()
         self.client.credentials(
-            HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.user).key}")
+            HTTP_AUTHORIZATION=f"Token {start_session(self.user)}")
 
     def test_endpoints_require_auth(self):
         self.client.credentials()
@@ -329,7 +334,7 @@ class SocketTests(TransactionTestCase):
 
     def test_ping_answers_without_touching_viewing(self):
         user = User.objects.create_user("c", password="pw")
-        token = Token.objects.create(user=user).key
+        token = start_session(user)
 
         async def run():
             ws = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
@@ -342,3 +347,163 @@ class SocketTests(TransactionTestCase):
             self.assertEqual(VIEWING.get(user.pk), 7)
             await ws.disconnect()
         async_to_sync(run)()
+
+
+class ImageUploadTests(TestCase):
+    def setUp(self):
+        from .models import Conversation
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_override = override_settings(MEDIA_ROOT=media.name)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+        patcher = patch("chat.views.run_in_background")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        customer = User.objects.create_user("customer", password="pw")
+        self.chat = Conversation.objects.create(customer=customer)
+        self.client = APIClient()
+        self.client.force_authenticate(customer)
+
+    def upload(self, data, name, content_type):
+        return self.client.post(f"/api/conversations/{self.chat.pk}/messages/",
+                                {"image": SimpleUploadedFile(name, data, content_type)}, format="multipart")
+
+    def picture(self, fmt, **options):
+        out = io.BytesIO()
+        Image.new("RGB", (20, 20), "red").save(out, fmt, **options)
+        return out.getvalue()
+
+    def test_real_images_are_stored_unchanged_under_a_safe_name(self):
+        second = Image.new("RGB", (20, 20), "blue")
+        cases = {"JPEG": ("jpg", {}), "PNG": ("png", {}), "GIF": ("gif", {}), "WEBP": ("webp", {}),
+                 "MPO": ("jpg", {"save_all": True, "append_images": [second]})}
+        for fmt, (extension, options) in cases.items():
+            with self.subTest(fmt):
+                data = self.picture(fmt, **options)
+                response = self.upload(data, "my photo.html", "image/png")
+                self.assertEqual(response.status_code, 201)
+                self.assertRegex(response.data["image"], rf"^/media/chat_images/[0-9a-f]{{32}}\.{extension}$")
+                with self.chat.messages.last().image.open() as stored:
+                    self.assertEqual(stored.read(), data)
+
+    def test_disguised_files_are_rejected(self):
+        bmp = self.picture("BMP")
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        for data in (b"<h1>not an image</h1>", svg, bmp, b"\x89PNG\r\n\x1a\n<script>", b"GIF89a"):
+            with self.subTest(data[:12]):
+                self.assertEqual(self.upload(data, "photo.png", "image/png").status_code, 400)
+        self.assertEqual(self.chat.messages.count(), 0)
+
+
+# These try many passwords; real hashing is slow on purpose.
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class AccountSecurityTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        patcher = patch("chat.views.run_in_background")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.user = User.objects.create_user("customer", password="right-password")
+        self.client = APIClient()
+
+    def login(self, password="right-password", username="customer", **headers):
+        return self.client.post("/api/login/", {"username": username, "password": password}, format="json", **headers)
+
+    def test_ip_limit_ignores_made_up_addresses(self):
+        codes = [self.login("x", f"nobody{i}", HTTP_X_FORWARDED_FOR=f"10.0.0.{i}, 203.0.113.9").status_code
+                 for i in range(21)]
+        self.assertEqual(codes[-1], 429)
+        self.assertEqual(self.login("x", HTTP_X_FORWARDED_FOR="203.0.113.10").status_code, 400)
+
+    def test_ip_limit_applies_when_signed_in(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {start_session(self.user)}")
+        self.assertEqual([self.login("x", f"nobody{i}").status_code for i in range(21)][-1], 429)
+
+    def test_account_limit_covers_every_ip_and_django_admin(self):
+        for i in range(MAX_LOGIN_FAILURES):
+            self.login("wrong", username="Customer " if i % 2 else "customer", HTTP_X_FORWARDED_FOR=f"203.0.113.{i}")
+        self.assertEqual(self.login(HTTP_X_FORWARDED_FOR="198.51.100.1").status_code, 429)
+        self.assertFalse(self.client.login(username="customer", password="right-password"))
+
+    def test_successful_login_resets_the_count(self):
+        for i in range(MAX_LOGIN_FAILURES - 1):
+            self.login("wrong", HTTP_X_FORWARDED_FOR=f"203.0.113.{i}")
+        for _ in range(2):
+            self.assertEqual(self.login(HTTP_X_FORWARDED_FOR="198.51.100.1").status_code, 200)
+
+    def use(self, token):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+        return self.client.get("/api/push/").status_code
+
+    def test_logout_ends_only_that_session(self):
+        phone, laptop = start_session(self.user), start_session(self.user)
+        self.assertEqual(self.use(phone), 200)
+        self.assertEqual(self.client.post("/api/logout/").status_code, 204)
+        self.assertEqual(self.use(phone), 401)
+        self.assertEqual(self.use(laptop), 200)
+
+    def test_sessions_end_on_expiry_password_change_and_deactivation(self):
+        token = start_session(self.user)
+        self.assertNotIn(token, self.user.login_sessions.values_list("token_hash", flat=True))
+        self.user.login_sessions.update(created=timezone.now() - timedelta(days=31))
+        self.assertEqual(self.use(token), 401)
+        token = start_session(self.user)
+        self.assertEqual(self.user.login_sessions.count(), 1) # the expired one is cleared
+        self.user.set_password("new-password")
+        self.user.save()
+        self.assertEqual(self.use(token), 401)
+        token = start_session(self.user)
+        self.user.is_active = False
+        self.user.save()
+        self.assertEqual(self.use(token), 401)
+
+    def send(self, user, count, **data):
+        from .models import Conversation
+        chat, _ = Conversation.objects.get_or_create(customer=self.user)
+        self.client.force_authenticate(user)
+        with patch("chat.views.broadcast"):
+            return [self.client.post(f"/api/conversations/{chat.pk}/messages/",
+                                     data or {"text": "hi"}).status_code for _ in range(count)]
+
+    def test_customers_are_limited_and_staff_are_not(self):
+        self.assertEqual(self.send(self.user, 41), [201] * 40 + [429])
+        self.assertEqual(self.client.get("/api/conversations/").status_code, 200)
+        staff = User.objects.create_user("staff", password="pw", is_staff=True)
+        self.assertEqual(set(self.send(staff, 60)), {201})
+
+    def test_image_uploads_have_a_lower_limit(self):
+        codes = []
+        for _ in range(11):
+            codes += self.send(self.user, 1, image=SimpleUploadedFile("a.png", b"not a picture", "image/png"))
+        self.assertEqual(codes, [400] * 10 + [429])
+        self.assertEqual(self.send(self.user, 1), [201])
+
+    def test_push_endpoints_must_be_real_push_services(self):
+        from .views import is_push_service
+        for good in ("https://fcm.googleapis.com/fcm/send/x", "https://web.push.apple.com/x",
+                     "https://updates.push.services.mozilla.com/wpush/v2/x", "https://wns2-par02p.notify.windows.com/w/?token=x"):
+            self.assertTrue(is_push_service(good), good)
+        for bad in ("https://127.0.0.1/x", "https://localhost/x", "http://fcm.googleapis.com/x", "https://fcm.googleapis.com:8000/x",
+                    "https://fcm.googleapis.com@127.0.0.1/x", "https://fcm.googleapis.com.evil.com/x", "https://evilpush.apple.com/x",
+                    "https://127.0.0.1\\@fcm.googleapis.com/x", "https://[bad", ""):
+            self.assertFalse(is_push_service(bad), bad)
+
+
+@override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
+class LogoutSocketTests(TransactionTestCase):
+    def test_logout_closes_that_sessions_socket(self):
+        user = User.objects.create_user("c", password="pw")
+        token = start_session(user)
+        session_id = user.login_sessions.get().pk
+
+        async def run():
+            ws = WebsocketCommunicator(ChatConsumer.as_asgi(), "/ws/chat/")
+            await ws.connect()
+            await ws.send_json_to({"token": token})
+            await ws.receive_json_from()
+            await get_channel_layer().group_send(f"session_{session_id}", {"type": "session.end"})
+            return await ws.receive_output()
+        self.assertEqual(async_to_sync(run)()["code"], 4001)

@@ -25,6 +25,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path("api/register/", views.register),
     path("api/login/", views.login),
+    path("api/logout/", views.logout),
     path("api/verify/", views.verify_email),
     path("api/resend-verification/", views.resend_verification),
     path("api/conversations/", views.conversations),

@@ -24,25 +24,24 @@ from django.utils import timezone
 from django.utils.html import format_html
 from email.utils import formataddr, parseaddr
 from math import ceil
+from urllib.parse import urlsplit
 
-from rest_framework.authtoken.models import Token
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from PIL import Image
 from pywebpush import WebPushException, webpush
 
+from .auth import (AuthThrottle, DailyImageThrottle, ImageThrottle, MessageThrottle,
+                   record_failure, start_session, too_many_failures)
 from .models import CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription
 
 logger = logging.getLogger(__name__)
 
 # Create your views here.
-class AuthThrottle(AnonRateThrottle):
-    scope = "auth"
-
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
@@ -133,8 +132,8 @@ def schedule_cleanup():
 
 
 def user_data(user):
-    token, _ = Token.objects.get_or_create(user=user)
-    return { "id" : user.pk, "token" : token.key, "username" : user.username,
+    """The signed-in user, with a token for a new session."""
+    return { "id" : user.pk, "token" : start_session(user), "username" : user.username,
              "is_admin" : user.is_staff, "is_superuser" : user.is_superuser }
 
 def message_data(m):
@@ -189,6 +188,24 @@ def broadcast_safely(chat, message, is_new=False):
         logger.exception("Failed to broadcast an update to conversation %s", chat.pk)
 
 
+# Browsers' push services. The endpoint comes from the client and our server
+# connects to it, so anything else could aim requests at internal machines.
+PUSH_HOSTS = ("fcm.googleapis.com", "web.push.apple.com")
+PUSH_HOST_SUFFIXES = (".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com")
+MAX_PUSH_DEVICES = 10
+
+
+def is_push_service(endpoint):
+    try:
+        url = urlsplit(endpoint)
+        host, port = url.hostname or "", url.port
+    except ValueError:
+        return False
+    return (url.scheme == "https" and port in (None, 443) and url.username is None
+            and "\\" not in endpoint
+            and (host in PUSH_HOSTS or host.endswith(PUSH_HOST_SUFFIXES)))
+
+
 def send_push(user, chat):
     """Deliver a Web Push notification to every active subscription of `user`.
     Payload stays generic — no message content, so lock screens stay private."""
@@ -200,6 +217,9 @@ def send_push(user, chat):
         "icon" : "/icons/icon-192.png",
     })
     for sub in PushSubscription.objects.filter(user=user):
+        if not is_push_service(sub.endpoint): # saved before endpoints were checked
+            sub.delete()
+            continue
         try:
             webpush(
                 subscription_info={"endpoint": sub.endpoint,
@@ -232,6 +252,10 @@ def notify_message(chat, message):
     for target in targets:
         if target.pk != message.sender_id and VIEWING.get(target.pk) != chat.pk:
             send_push(target, chat)
+
+
+def locked_response():
+    return Response({ "error" : "Too many failed attempts for this account. Try again in an hour." }, status=429)
 
 
 @api_view(["POST"])
@@ -296,8 +320,12 @@ def verify_email(request):
 @throttle_classes([AuthThrottle])
 @transaction.atomic
 def resend_verification(request):
-    user = User.objects.select_for_update().filter(username__iexact=str(request.data.get("username", "")).strip()).first()
+    username = str(request.data.get("username", "")).strip()
+    if too_many_failures(username):
+        return locked_response()
+    user = User.objects.select_for_update().filter(username__iexact=username).first()
     if not user or not user.check_password(str(request.data.get("password", ""))):
+        record_failure(username)
         return Response({ "error" : "Wrong username or password." }, status=400)
     if user.is_active:
         return Response({ "error" : "That account is already verified." }, status=400)
@@ -314,15 +342,30 @@ def resend_verification(request):
 @permission_classes([AllowAny])
 @throttle_classes([AuthThrottle])
 def login(request):
-    user = authenticate(username = str(request.data.get("username", "")).strip(),
+    username = str(request.data.get("username", "")).strip()
+    if too_many_failures(username):
+        return locked_response()
+    user = authenticate(username = username,
                         password = str(request.data.get("password", "")))
 
     if not user:
-        pending = User.objects.filter(username__iexact=str(request.data.get("username", "")).strip()).first()
+        pending = User.objects.filter(username__iexact=username).first()
         if pending and not pending.is_active and pending.check_password(str(request.data.get("password", ""))):
             return Response({ "error" : "Please verify your email before logging in.", "unverified" : True }, status=400)
         return Response({ "error" : "Wrong username or password." }, status=400)
     return Response(user_data(user))
+
+
+@api_view(["POST"])
+def logout(request):
+    session_group = f"session_{request.auth.pk}"
+    request.auth.delete()
+    try: # drop any live chat connection opened with this session
+        async_to_sync(get_channel_layer().group_send)(session_group, {"type": "session.end"})
+    except Exception:
+        logger.exception("Failed to close the sockets of a logged-out session")
+    return Response(status=204)
+
 
 @api_view(["GET"])
 def conversations(request):
@@ -333,6 +376,23 @@ def conversations(request):
         Conversation.objects.get_or_create(customer = request.user)
         chats = Conversation.objects.filter(customer = request.user)
     return Response([conversation_data(c) for c in with_last_message(chats)])
+
+
+# Pillow's name for each allowed format. MPO is the multi-picture JPEG some phones save.
+IMAGE_EXTENSIONS = {"JPEG": "jpg", "MPO": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp"}
+
+
+def image_extension(upload):
+    """Extension for an allowed image, judged by its contents, else None. The
+    content type and filename come from the sender and can't be trusted."""
+    try:
+        with Image.open(upload, formats=("JPEG", "PNG", "GIF", "WEBP")) as image:
+            extension = IMAGE_EXTENSIONS.get(image.format)
+            image.verify()
+    except Exception: # Pillow raises many error types for broken or hostile files
+        return None
+    upload.seek(0)
+    return extension
 
 
 def already_sent(sender, client_id, chat):
@@ -346,6 +406,7 @@ def already_sent(sender, client_id, chat):
 
 
 @api_view(["GET", "POST"])
+@throttle_classes([MessageThrottle, ImageThrottle, DailyImageThrottle])
 def messages(request, pk):
     # Admin can open any chat, customers only their own
     chats = Conversation.objects.select_related("customer")
@@ -386,8 +447,11 @@ def messages(request, pk):
     if image:
         if image.size > 20 * 1024 * 1024:
             return Response({ "error" : "Images can be up to 20 MB." }, status=400)
-        if image.content_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+        extension = image_extension(image)
+        if not extension:
             return Response({ "error" : "Only JPEG, PNG, GIF and WebP images are allowed." }, status=400)
+        # Never keep the uploaded name: its extension decides how browsers treat the file.
+        image.name = f"{uuid.uuid4().hex}.{extension}"
     message = Message(conversation=chat, sender=request.user, text=text,
                       image=image if image else "", client_id=client_id)
     changed = ["updated"]
@@ -483,11 +547,13 @@ def push_subscribe(request):
     endpoint = str(request.data.get("endpoint", ""))
     keys = request.data.get("keys") or {}
     p256dh, auth = str(keys.get("p256dh", "")), str(keys.get("auth", ""))
-    if not endpoint.startswith("https://") or not p256dh or not auth:
+    if not is_push_service(endpoint) or not p256dh or not auth:
         return Response({ "error" : "Invalid push subscription." }, status=400)
     PushSubscription.objects.update_or_create(
         endpoint=endpoint,
         defaults={"user" : request.user, "p256dh" : p256dh, "auth" : auth})
+    devices = PushSubscription.objects.filter(user=request.user)
+    devices.exclude(pk__in=list(devices.order_by("-id").values_list("pk", flat=True)[:MAX_PUSH_DEVICES])).delete()
     return Response(status=201)
 
 

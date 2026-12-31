@@ -2,10 +2,10 @@
 
 :root {
   color-scheme: dark;
-  --accent: #e6c36a;
-  --accent-hover: #f4d992;
-  --accent-soft: #292416;
-  --accent-border: #66532b;
+  --accent: #d4af37;
+  --accent-hover: #f1d56e;
+  --accent-soft: #2a2310;
+  --accent-border: #7a6122;
   --text: #f5f0e5;
   --text-2: #c0b9aa;
   --text-3: #a49d90;
@@ -42,6 +42,11 @@
   --accent-hover: #fac3d0;
   --accent-soft: #2e1b21;
   --accent-border: #743f4d;
+}
+
+/* A polished metal look, in whichever colour was chosen */
+:root {
+  --metal: linear-gradient(135deg, var(--accent-hover), var(--accent) 50%, color-mix(in srgb, var(--accent) 84%, #000));
 }
 
 * {
@@ -105,7 +110,7 @@ textarea {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--metal);
   color: #17140c;
 }
 
@@ -927,6 +932,13 @@ textarea {
   letter-spacing: 0.06em;
 }
 
+.topbar-name, .customer-home h2 {
+  width: fit-content;
+  background: var(--metal);
+  background-clip: text;
+  color: transparent;
+}
+
 .topbar-actions {
   margin-left: auto;
   display: flex;
@@ -1199,7 +1211,7 @@ textarea {
   background-image: linear-gradient(160deg, var(--accent-border), transparent 75%);
 }
 
-.swatch-gold { background-color: #e6c36a; }
+.swatch-gold { background-color: #d4af37; }
 .swatch-emerald { background-color: #6fd6a3; }
 .swatch-sky { background-color: #7cc4f5; }
 .swatch-rose { background-color: #f5a3b8; }
@@ -1269,7 +1281,7 @@ textarea {
 }
 
 .msg-row.own .msg {
-  background: var(--accent);
+  background: linear-gradient(135deg, var(--accent-hover), var(--accent));
   color: #17140c;
   border-bottom-right-radius: 4px;
 }
@@ -2147,7 +2159,7 @@ textarea {
 }
 
 .auth-main {
-  background: radial-gradient(ellipse at bottom right, #e6c36a08, transparent 65%);
+  background: radial-gradient(ellipse at bottom right, #d4af3708, transparent 65%);
 }
 
 .auth-form h1, .customer-home h2 {
@@ -2247,10 +2259,10 @@ textarea {
   padding: 8px 16px;
   border: 1px solid var(--accent-border);
   border-radius: 999px;
-  background: linear-gradient(120deg, var(--accent-hover), var(--accent));
+  background: var(--metal);
   color: #17140c;
   font-weight: 700;
-  box-shadow: 0 4px 28px #b08b3026;
+  box-shadow: 0 4px 28px #d4af3740;
 }
 
 .support-launcher .dot {
@@ -2606,38 +2618,59 @@ body:has(.chat-page:not([hidden])) {
 }
 
 .trending-section .game-card {
-  border-color: var(--accent-border);
+  --glow: 0 0 34px #f1c94499, 0 0 80px #d4af3755;
 }
 
+/* Always gold, whichever colour the person chose */
 .game-card {
+  --glow: 0 0 22px #e8bf3f80, 0 0 54px #d4af3740;
   position: relative;
   display: flex;
   flex-direction: column;
   padding: 14px;
-  border: 1px solid var(--border);
+  border: 1.5px solid #d4af37;
   border-radius: 16px;
-  background: linear-gradient(135deg, #1e1d20, #141519);
+  background: linear-gradient(145deg, #3a2e10, #1a160c 45%, #141310);
   color: var(--text);
   text-decoration: none;
-  overflow: hidden;
-  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+  transition: transform 0.15s;
 }
 
+/* The glow breathes by fading, which is far cheaper than redrawing a shadow */
 .game-card::after {
   content: "";
   position: absolute;
-  width: 140px;
-  height: 140px;
-  right: -70px;
-  top: -70px;
-  border-radius: 50%;
-  background: radial-gradient(circle, #e6c36a1c, transparent 70%);
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: var(--glow);
+  pointer-events: none;
+  animation: game-glow 2.8s ease-in-out infinite alternate;
+}
+
+.game-card:nth-child(even)::after {
+  animation-delay: -1.4s;
+}
+
+.still .game-card::after {
+  animation: none;
+}
+
+@keyframes game-glow {
+  from { opacity: 0.45; }
+  to { opacity: 1; }
 }
 
 .game-card:hover {
-  border-color: var(--accent-border);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow);
+  transform: translateY(-3px);
+}
+
+.game-card:hover::after {
+  animation: none;
+  box-shadow: 0 0 40px #f6d365b3, 0 0 90px #d4af3773;
+}
+
+.game-card strong {
+  color: #f1d56e;
 }
 
 .game-open {

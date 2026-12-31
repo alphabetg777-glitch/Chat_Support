@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 
 const FRAME = 1000 / 30;  // 30 pictures a second is smooth enough and easy on phones
-const COLORS = ["#e6c36a", "#f4d992", "#75d5a0", "#7cc4f5", "#f5a3b8"];
+const COLORS = ["#d4af37", "#f1d56e", "#75d5a0", "#7cc4f5", "#f5a3b8"];
 const GRAVITY = 0.045;
 const random = (from, to) => from + Math.random() * (to - from);
 
@@ -14,7 +14,7 @@ function drawCoin(ctx, { x, y, size, spin }) {
   const width = Math.max(Math.abs(Math.cos(spin)) * size, 1.5); // narrower as it turns
   ctx.beginPath();
   ctx.ellipse(x, y, width, size, 0, 0, Math.PI * 2);
-  ctx.fillStyle = "#d9ac3f";
+  ctx.fillStyle = "#d4af37";
   ctx.fill();
   ctx.lineWidth = 1.5;
   ctx.strokeStyle = "#8a6a1f";

@@ -344,7 +344,7 @@ const GAMES = [
       )}
 
       {!user?.is_admin && (
-        <main className="customer-home" inert={chatOpen}>
+        <main className={effects ? "customer-home" : "customer-home still"} inert={chatOpen}>
           <section className="game-section trending-section" aria-labelledby="trending-games">
             <h2 id="trending-games">Top Trending Games</h2>
             <div className="game-grid">

@@ -3,6 +3,8 @@ import { api } from "../api";
 import Icon from "./Icon";
 import PhotoViewer from "./PhotoViewer";
 
+// /?preview=cashouts shows the design with sample data, and says so.
+const PREVIEW = new URLSearchParams(location.search).get("preview") === "cashouts";
 const ENOUGH_TO_GLIDE = 6; // fewer would leave gaps, so they stand still
 const SECONDS_PER_CARD = 5;
 
@@ -33,13 +35,15 @@ export default function CashoutStrip({ still }) {
   const [photo, setPhoto] = useState(null);
 
   useEffect(() => {
-    api("cashouts/").then(setCashouts).catch(() => {}); // the page works without them
+    const load = PREVIEW ? import("../sampleCashouts").then((m) => m.default) : api("cashouts/");
+    load.then(setCashouts).catch(() => {}); // the page works without them
   }, []);
 
   if (!cashouts.length) return null;
   const glide = !still && cashouts.length >= ENOUGH_TO_GLIDE;
   return (
     <section className="cashouts" aria-labelledby="cashouts">
+      {PREVIEW && <p className="preview-note" role="note">Design preview with sample data. Visitors don't see these cashouts.</p>}
       <h2 id="cashouts">Our Cashouts &amp; Winnings</h2>
       <div className={glide ? "cashout-window glide" : "cashout-window"}>
         <ul className="cashout-track" style={{ animationDuration: `${cashouts.length * SECONDS_PER_CARD}s` }}>

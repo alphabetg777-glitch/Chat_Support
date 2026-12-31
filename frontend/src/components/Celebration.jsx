@@ -1,9 +1,7 @@
 import { useEffect, useRef } from "react";
+import { Fireworks } from "./fireworks";
 
-const FRAME = 1000 / 30;  // 30 pictures a second is smooth enough and easy on phones
-const COLORS = ["#ffd24a", "#ffe89a", "#5dffa8", "#5cc8ff", "#ff7fa6", "#ff9d3c"];
-const GRAVITY = 0.05;
-const SPARKS = 70;
+const FRAME = 1000 / 30;  // coins: 30 pictures a second is smooth enough and easy on phones
 const random = (from, to) => from + Math.random() * (to - from);
 
 function newCoin(width, height, anywhere) {
@@ -29,71 +27,28 @@ function drawCoin(ctx, { x, y, size, spin }) {
   ctx.stroke();
 }
 
-// Fireworks and falling coins behind the landing page. Rendered only while it
-// should run; the browser itself pauses it in hidden tabs.
-export default function Celebration() {
+// A canvas over the whole window. `start(ctx)` gives { resize, draw }; draw gets
+// the time since the page opened, in ms. Browsers pause it in hidden tabs.
+function useCanvas(start) {
   const ref = useRef(null);
-
   useEffect(() => {
     const canvas = ref.current;
     const ctx = canvas.getContext("2d");
-    let width, height, coins = [], sparks = [], frame, last = 0, nextBurst = 0;
+    const scene = start(ctx);
+    let frame;
 
     function resize() {
-      const scale = Math.min(devicePixelRatio || 1, 2);
-      ({ clientWidth: width, clientHeight: height } = canvas);
+      const scale = Math.min(devicePixelRatio || 1, 1.5);
+      const { clientWidth: width, clientHeight: height } = canvas;
       canvas.width = width * scale;
       canvas.height = height * scale;
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      const count = Math.min(Math.round(width / 38), 34);
-      coins = Array.from({ length: count }, () => newCoin(width, height, true));
+      scene.resize(width, height);
     }
-
-    function burst() {
-      const x = random(width * 0.1, width * 0.9), y = random(height * 0.1, height * 0.5);
-      const color = COLORS[Math.floor(Math.random() * COLORS.length)];
-      for (let i = 0; i < SPARKS; i++) {
-        const angle = (i / SPARKS) * Math.PI * 2, speed = random(2, 6.5);
-        sparks.push({ x, y, dx: Math.cos(angle) * speed, dy: Math.sin(angle) * speed, life: 1, color });
-      }
-    }
-
     function draw(now) {
       frame = requestAnimationFrame(draw);
-      if (now - last < FRAME - 2) return;
-      last = now;
-      if (now > nextBurst) {
-        burst();
-        nextBurst = now + random(1000, 2200); // well below flashing speed
-      }
-      ctx.clearRect(0, 0, width, height);
-      sparks = sparks.filter((s) => s.life > 0);
-      ctx.globalCompositeOperation = "lighter"; // crossing sparks shine brighter
-      ctx.lineCap = "round";
-      for (const s of sparks) {
-        ctx.globalAlpha = s.life;
-        ctx.strokeStyle = s.color;
-        ctx.lineWidth = 3.5;
-        ctx.beginPath();
-        ctx.moveTo(s.x - s.dx * 3, s.y - s.dy * 3);
-        ctx.lineTo(s.x, s.y);
-        ctx.stroke();
-        s.x += s.dx;
-        s.y += s.dy;
-        s.dx *= 0.98;
-        s.dy = s.dy * 0.98 + GRAVITY;
-        s.life -= 0.013;
-      }
-      ctx.globalCompositeOperation = "source-over";
-      ctx.globalAlpha = 1;
-      coins.forEach((coin, i) => {
-        drawCoin(ctx, coin);
-        coin.y += coin.speed;
-        coin.spin += coin.turn;
-        if (coin.y > height + 20) coins[i] = newCoin(width, height, false);
-      });
+      scene.draw(now);
     }
-
     resize();
     window.addEventListener("resize", resize);
     frame = requestAnimationFrame(draw);
@@ -101,7 +56,63 @@ export default function Celebration() {
       cancelAnimationFrame(frame);
       window.removeEventListener("resize", resize);
     };
-  }, []);
+  }, [start]);
+  return ref;
+}
 
-  return <canvas className="celebration" ref={ref} aria-hidden="true" />;
+const COVERS = ".game-card, .rule-card, .statement";
+const inSight = (x, y) => !document.elementFromPoint(x, y)?.closest(COVERS);
+
+function startFireworks(ctx) {
+  const show = new Fireworks();
+  let last = null;
+  return {
+    resize: (width, height) => show.resize(width, height),
+    draw(now) {
+      const dt = last === null ? 0.016 : Math.min((now - last) / 1000, 0.05); // no leap after a pause
+      last = now;
+      show.step(dt, inSight);
+      show.draw(ctx, dt);
+    },
+  };
+}
+
+function coinsScene(ctx, front) {
+  let width, height, coins = [], last = 0;
+  return {
+    resize(w, h) {
+      width = w;
+      height = h;
+      const count = front ? Math.min(Math.max(Math.round(width / 130), 4), 9) : Math.min(Math.round(width / 38), 34);
+      coins = Array.from({ length: count }, () => newCoin(width, height, true));
+    },
+    draw(now) {
+      if (now - last < FRAME - 2) return;
+      last = now;
+      ctx.clearRect(0, 0, width, height);
+      coins.forEach((coin, i) => {
+        drawCoin(ctx, coin);
+        coin.y += coin.speed;
+        coin.spin += coin.turn;
+        if (coin.y > height + 30) coins[i] = newCoin(width, height, false);
+      });
+    },
+  };
+}
+const startBackCoins = (ctx) => coinsScene(ctx, false);
+const startFrontCoins = (ctx) => coinsScene(ctx, true);
+
+// Fireworks and falling coins behind the landing page, and a few coins in front
+// of the game cards. Rendered only while it should run.
+export default function Celebration() {
+  const fireworks = useCanvas(startFireworks);
+  const backCoins = useCanvas(startBackCoins);
+  const frontCoins = useCanvas(startFrontCoins);
+  return (
+    <>
+      <canvas className="celebration" ref={fireworks} aria-hidden="true" />
+      <canvas className="celebration" ref={backCoins} aria-hidden="true" />
+      <canvas className="celebration front" ref={frontCoins} aria-hidden="true" />
+    </>
+  );
 }

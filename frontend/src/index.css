@@ -2173,6 +2173,7 @@ textarea {
 }
 
 .customer-home h2 {
+  filter: drop-shadow(0 0 3px #000) drop-shadow(0 0 8px #000); /* readable while fireworks pass behind */
   margin: 12px 0;
   font-size: clamp(30px, 5vw, 44px);
 }
@@ -2373,6 +2374,16 @@ body:has(.chat-page:not([hidden])) {
   pointer-events: none;
 }
 
+/* Over the game cards, but never over buttons or the text people must read */
+.celebration.front {
+  z-index: 2;
+}
+
+.topbar, .dash-header, .rules, .cashouts {
+  position: relative;
+  z-index: 3;
+}
+
 .rules {
   max-width: 860px;
   margin: 48px auto 0;
@@ -2382,6 +2393,20 @@ body:has(.chat-page:not([hidden])) {
 
 .cashouts {
   margin-top: 48px;
+}
+
+.preview-note {
+  position: fixed;
+  bottom: calc(14px + env(safe-area-inset-bottom));
+  left: 14px;
+  z-index: 50;
+  max-width: min(300px, calc(100vw - 230px));
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 12px;
 }
 
 .cashout-window {
@@ -2497,6 +2522,9 @@ body:has(.chat-page:not([hidden])) {
   justify-content: space-between;
   gap: 12px 24px;
   margin-bottom: 18px;
+  padding: 14px;
+  border-radius: var(--radius);
+  background: #0d0e10e0; /* over the fireworks */
 }
 
 .rules-head h2 {

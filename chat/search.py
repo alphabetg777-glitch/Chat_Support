@@ -75,7 +75,7 @@ def search(request):
 @api_view(["GET"])
 @throttle_classes([ActionThrottle])
 def media(request, pk):
-    """?kind=photos, files (documents) or links, optionally &before=<message id>."""
+    """?kind=photos, files (documents), links or calls, optionally &before=<message id>."""
     chat = _chat(request.user, pk)
     messages = visible_messages(request.user).filter(conversation=chat)
     kind = request.query_params.get("kind")
@@ -85,8 +85,10 @@ def media(request, pk):
         messages = messages.exclude(file="").filter(audio_seconds=None)
     elif kind == "links":
         messages = messages.filter(Q(text__icontains="http://") | Q(text__icontains="https://"))
+    elif kind == "calls":
+        messages = messages.filter(call__isnull=False)
     else:
-        return Response({"error": "kind must be photos, files or links."}, status=400)
+        return Response({"error": "kind must be photos, files, links or calls."}, status=400)
     try:
         before = _number(request, "before")
     except ValueError as e:

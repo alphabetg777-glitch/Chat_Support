@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { formatDuration, linkExpired } from "../chat/attachments";
+import Icon from "./Icon";
 
 let playingNow = null; // only one voice message plays at a time
 
@@ -48,7 +49,7 @@ export default function VoiceMessage({ audio, onLinkExpired }) {
   return (
     <span className="voice">
       <button type="button" className="voice-play" onClick={toggle} aria-label={playing ? "Pause voice message" : "Play voice message"}>
-        {playing ? "❚❚" : "▶"}
+        <Icon name={playing ? "pause" : "play"} size={16} />
       </button>
       <input type="range" min={0} max={audio.seconds} step={0.1} value={Math.min(at, audio.seconds)} aria-label="Position"
         aria-valuetext={formatDuration(at)} onChange={(e) => { ref.current.currentTime = +e.target.value; setAt(+e.target.value); }} />

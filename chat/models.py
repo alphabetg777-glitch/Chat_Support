@@ -40,6 +40,9 @@ class Message(models.Model):
     reply_to = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="replies")
     is_reply = models.BooleanField(default=False) # still true after the original is deleted
     pinned_at = models.DateTimeField(null=True, blank=True, editable=False)
+    automatic = models.BooleanField(default=False, editable=False) # the away reply
+    # Set on the entry a finished call leaves in the chat; `text` then describes it.
+    call = models.OneToOneField("Call", on_delete=models.CASCADE, null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ["id"]
@@ -125,6 +128,94 @@ class Call(models.Model):
 
     class Meta:
         ordering = ["-created"]
+
+    @property
+    def seconds(self):
+        """How long they could talk; None if they never could."""
+        if self.connected_at and self.ended_at:
+            return max(0, int((self.ended_at - self.connected_at).total_seconds()))
+
+    def __str__(self):
+        if self.seconds is not None:
+            return f"Audio call ({self.seconds // 60}:{self.seconds % 60:02})"
+        if self.status in (self.MISSED, self.CANCELLED):
+            return "Missed audio call"
+        if self.status == self.REJECTED:
+            return "Declined audio call"
+        return "Audio call didn't connect"
+
+
+class Cashout(models.Model):
+    """A real payout for the landing page, added in the Django admin."""
+    name = models.CharField("customer name", max_length=60,
+        help_text="Everyone can see this. Use a first name and initial, such as “Maria G.”")
+    amount = models.DecimalField("amount in dollars", max_digits=9, decimal_places=2, validators=[MinValueValidator(1)])
+    game = models.CharField(max_length=60, blank=True)
+    method = models.CharField("paid by", max_length=40, blank=True, help_text="For example: Cash App")
+    paid_on = models.DateField("date paid", default=timezone.localdate)
+    # Under branding/, the one folder Nginx serves to the public.
+    photo = models.ImageField(upload_to="branding/cashouts/", blank=True,
+        help_text="Optional photo of the payment. Everyone can see it: hide account numbers, emails and phone numbers first.")
+    confirmed = models.BooleanField("real payout, and the customer agreed to show it", default=False,
+        help_text="Only ticked cashouts appear on the site.")
+
+    class Meta:
+        ordering = ["-paid_on", "-id"]
+
+    def __str__(self):
+        return f"{self.name}: ${self.amount}"
+
+
+class PlatformRule(models.Model):
+    """One card in the rules section of the landing page."""
+    icon = models.CharField(max_length=8, blank=True, help_text="One emoji")
+    title = models.CharField(max_length=80)
+    summary = models.CharField(max_length=160, help_text="Always visible, under the title.")
+    details = models.TextField(max_length=1000, blank=True, help_text="Shown when the card is opened. Keep the amounts the same as in the summary.")
+    position = models.PositiveSmallIntegerField(default=0, help_text="Lower numbers come first.")
+    shown = models.BooleanField("show on the site", default=True)
+
+    class Meta:
+        ordering = ["position", "id"]
+
+    def __str__(self):
+        return self.title
+
+
+class QuickReply(models.Model):
+    """A saved answer support can put in the message box."""
+    title = models.CharField(max_length=60, help_text="Only support sees this.")
+    text = models.TextField(max_length=2000)
+    position = models.PositiveSmallIntegerField(default=0, help_text="Lower numbers come first.")
+
+    class Meta:
+        ordering = ["position", "id"]
+        verbose_name_plural = "quick replies"
+
+    def __str__(self):
+        return self.title
+
+
+class AwaySettings(models.Model):
+    """Singleton row: the automatic reply while no support agent is online."""
+    enabled = models.BooleanField("away message on", default=True,
+        help_text="Sent when a customer writes and no support agent has the site open, at most once every 6 hours per customer.")
+    text = models.TextField("message", max_length=2000,
+        default="Thanks for your message! Our team is away right now. We'll reply here as soon as we're back.")
+
+    @classmethod
+    def current(cls):
+        return cls.objects.first() or cls()
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "Away message"
+
+    class Meta:
+        verbose_name_plural = "Away message"
 
 
 class CompanyConfig(models.Model):

@@ -38,7 +38,7 @@ export default function SavedMessages({ user, load, onOpen, onUnsave, onClose })
       <p>Only you can see this list. Messages are deleted after 30 days, saved ones too.</p>
       {error && <p role="alert">{error} <button className="btn btn-outline btn-sm" onClick={() => setAttempt((n) => n + 1)}>Retry</button></p>}
       {!saved && !error && <p role="status">Loading…</p>}
-      {saved?.length === 0 && <p>Nothing saved yet. Choose “more”, then “Save” on a message.</p>}
+      {saved?.length === 0 && <p>Nothing saved yet. Open a message's menu and choose “Save”.</p>}
       <ul className="results">
         {saved?.map((s) => (
           <li key={s.saved_id}>

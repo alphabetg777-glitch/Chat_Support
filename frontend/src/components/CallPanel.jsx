@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import Avatar from "./Avatar";
+import Icon from "./Icon";
 
 const LABELS = { calling: "Calling…", incoming: "Incoming audio call", connecting: "Connecting…", reconnecting: "Reconnecting…" };
 
@@ -33,7 +34,7 @@ export default function CallPanel({ call, name, onAnswer, onHangUp, onMute }) {
         {talking && (
           <button className="btn btn-outline" onClick={onMute} aria-pressed={call.muted}>{call.muted ? "Unmute" : "Mute"}</button>
         )}
-        {phase === "incoming" && <button className="btn call-answer" onClick={onAnswer}>Answer</button>}
+        {phase === "incoming" && <button className="btn call-answer" onClick={onAnswer}><Icon name="phone" size={17} />Answer</button>}
         {phase !== "ended" && (
           <button className="btn call-end" onClick={onHangUp}>{phase === "incoming" ? "Decline" : phase === "calling" ? "Cancel" : "End"}</button>
         )}

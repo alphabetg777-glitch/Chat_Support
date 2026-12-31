@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
 import { FIND_PAGE_SIZE } from "../chat/ChatStore";
+import CallMessage from "./CallMessage";
 import Dialog from "./Dialog";
 import DocumentMessage from "./DocumentMessage";
 
-const TABS = [["photos", "Photos"], ["files", "Files"], ["links", "Links"]];
-const EMPTY = { photos: "No photos in this chat.", files: "No documents in this chat.", links: "No links in this chat." };
+const TABS = [["photos", "Photos"], ["files", "Files"], ["links", "Links"], ["calls", "Calls"]];
+const EMPTY = { photos: "No photos in this chat.", files: "No documents in this chat.", links: "No links in this chat.", calls: "No calls in this chat." };
 
 const dateOf = (m) => new Date(m.created).toLocaleDateString(undefined, { dateStyle: "medium" });
 
-// A chat's photos, documents and links. Voice notes are left out.
-export default function Gallery({ load, onPhoto, onDocument, onGoTo, onClose }) {
+// A chat's photos, documents, links and calls. Voice notes are left out.
+export default function Gallery({ user, load, onPhoto, onDocument, onGoTo, onClose }) {
   const [kind, setKind] = useState("photos");
   const [pages, setPages] = useState({}); // kind -> { items, hasMore }, once loaded
   const [error, setError] = useState("");
@@ -48,7 +49,7 @@ export default function Gallery({ load, onPhoto, onDocument, onGoTo, onClose }) 
   );
 
   return (
-    <Dialog title="Photos, files and links" className="gallery" onClose={onClose}
+    <Dialog title="Photos, files, links and calls" className="gallery" onClose={onClose}
       actions={page?.hasMore && <button className="btn btn-outline" onClick={loadMore}>Load more</button>}>
       <div className="favorite-filters" role="group" aria-label="What to show">
         {TABS.map(([key, label]) => (
@@ -72,6 +73,12 @@ export default function Gallery({ load, onPhoto, onDocument, onGoTo, onClose }) 
         )}
         {kind === "files" && shown?.map((m) => (
           <div className="gallery-row" key={m.id}><DocumentMessage file={m.file} onOpen={() => onDocument(m)} />{from(m)}</div>
+        ))}
+        {kind === "calls" && shown?.map((m) => (
+          <div className="gallery-row" key={m.id}>
+            <CallMessage call={m.call} own={user.is_admin} />
+            <small>{new Date(m.created).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })} · <button className="link-btn" onClick={() => onGoTo(m.id)}>Show in chat</button></small>
+          </div>
         ))}
         {kind === "links" && shown?.map((m) => (
           <div className="gallery-row" key={m.id}>

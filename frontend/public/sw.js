@@ -62,6 +62,8 @@ self.addEventListener("push", (e) => {
       body: data.body || "You have a new message.",
       icon: data.icon || "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
+      // A newer one with the same tag takes its place, and alerts again
+      ...(data.tag && { tag: data.tag, renotify: true }),
       data: { url: data.url || "/" },
     })
   );

@@ -406,7 +406,9 @@ export class ChatStore {
     const mine = message.from_admin === this.user.is_admin;
     if (!mine) this.#setTheirTyping(message.conversation, false);
     this.#fetchQuote(message);
-    if (!mine && message.conversation !== this.#viewing) {
+    // Not for edits, nor for the entry a call they answered leaves behind.
+    const talked = message.call && message.call.seconds !== null;
+    if (!mine && !message.edited && !talked && message.conversation !== this.#viewing) {
       const unread = this.state.unread;
       this.#set({ unread: { ...unread, [message.conversation]: (unread[message.conversation] || 0) + 1 } });
       this.onUnseenMessage();
@@ -580,6 +582,8 @@ export class ChatStore {
     const { conversation, message, saved } = await this.#change(`messages/${id}/saved/`, on);
     this.#patch(conversation, message, { saved });
   }
+
+  loadQuickReplies = () => this.#get("quick-replies/");
 
   loadSaved = (before) => this.#get(`saved/${before ? `?before=${before}` : ""}`);
 

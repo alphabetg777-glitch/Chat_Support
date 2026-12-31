@@ -123,8 +123,9 @@ class MessageApiTests(TestCase):
     def test_edit_and_close_survive_unavailable_broadcast(self, broadcast):
         from .models import Conversation, Message
         chat = Conversation.objects.create(customer=self.customer)
-        message = Message.objects.create(conversation=chat, sender=self.customer, text="old")
-        self.client.force_authenticate(User.objects.create_user("staff", password="pw", is_staff=True))
+        staff = User.objects.create_user("staff", password="pw", is_staff=True)
+        message = Message.objects.create(conversation=chat, sender=staff, text="old")
+        self.client.force_authenticate(staff)
         self.assertEqual(self.client.patch(f"/api/messages/{message.pk}/", {"text": "new"}, format="json").status_code, 200)
         self.assertEqual(self.client.patch(f"/api/conversations/{chat.pk}/", {"is_open": False}, format="json").status_code, 200)
 
@@ -517,6 +518,8 @@ class LogoutSocketTests(TransactionTestCase):
 
 class ReplyTests(TestCase):
     def setUp(self):
+        from .models import AwaySettings
+        AwaySettings(enabled=False).save() # these tests look at the last message
         from .models import Conversation, Message
         for target in ("chat.views.run_in_background", "chat.views.broadcast_data"):
             patcher = patch(target)
@@ -573,6 +576,9 @@ class ReplyTests(TestCase):
         self.assertEqual(self.last(self.root)["reply"]["id"], self.original.pk)
         self.assertEqual(self.reply(self.staff, self.original.pk).status_code, 400)
         reply = self.chat.messages.last()
+        self.client.force_authenticate(self.staff)
+        reply.sender = self.staff # support can only edit its own side's messages
+        reply.save()
         edited = self.client.patch(f"/api/messages/{reply.pk}/", {"text": "edited"}, format="json")
         self.assertEqual(edited.data["reply"], {"id": None})
 
@@ -1285,6 +1291,9 @@ class CallTests(TransactionTestCase):
         self.ann, self.ben, self.cat = (User.objects.create_user(n) for n in ("ann", "ben", "cat"))
         self.chat = {u: Conversation.objects.create(customer=u) for u in (self.ann, self.ben, self.cat)}
         CallSettings.objects.create(enabled=True)
+        background = patch("chat.views.run_in_background") # its thread would use another database connection
+        self.background = background.start()
+        self.addCleanup(background.stop)
 
     def scenario(self, run):
         """Runs `run(join)`, where `await join(user)` opens a signed-in page."""
@@ -1417,7 +1426,6 @@ class CallTests(TransactionTestCase):
                 await self.send(page, type="start", conversation=self.chat[user].pk)
                 self.assertIn(text, (await self.get(page, "refused"))["message"])
             agent, agent2, ann = await join(self.staff), await join(self.staff2), await join(self.ann)
-            await refused(agent, self.ben, "isn't online")
             ben = await join(self.ben)
             await self.connect_call(agent, ann)
             await refused(agent, self.ben, "already on a call")
@@ -1466,6 +1474,61 @@ class CallTests(TransactionTestCase):
                         self.assertEqual((await self.get(page, "ended"))["reason"], reason)
         self.scenario(run)
         self.assertEqual(self.status(), ["cancelled", "missed", "rejected"])
+
+    @override_settings(VAPID_PRIVATE_KEY="key")
+    def test_offline_customer_gets_a_missed_call(self):
+        async def run(join):
+            agent = await join(self.staff)
+            with patch.object(self.calls, "RING_SECONDS", 0.1):
+                await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+                await self.get(agent, "ringing")
+                self.assertEqual((await self.get(agent, "ended"))["reason"], "missed")
+            while not (data := await agent.receive_json_from(timeout=3)).get("message"):
+                pass
+            self.assertEqual(data["message"]["call"], {"status": "missed", "seconds": None})
+            self.assertEqual(data["conversation"]["last"], "Missed audio call")
+        self.scenario(run)
+        pushes = [c.args[2] for c in self.background.call_args_list if c.args[1] == self.ann.pk]
+        self.assertEqual([p["title"] for p in pushes], ["Support is calling you", "Missed call from Support"])
+        self.assertEqual(pushes[0]["tag"], pushes[1]["tag"])
+
+    def test_offline_customer_can_open_the_site_and_answer(self):
+        async def run(join):
+            agent = await join(self.staff)
+            await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+            call = (await self.get(agent, "ringing"))["id"]
+            ann = await join(self.ann)
+            self.assertEqual(ann.ready["incoming_call"]["id"], call)
+            await self.send(ann, type="answer", id=call)
+            await self.get(ann, "accepted")
+            await self.get(agent, "answered")
+        self.scenario(run)
+
+    def test_finished_calls_stay_in_the_chat(self):
+        async def run(join):
+            agent, ann = await join(self.staff), await join(self.ann)
+            _, accepted = await self.connect_call(agent, ann)
+            await self.send(ann, type="connected", id=accepted["id"])
+            await self.send(ann, type="end", id=accepted["id"])
+            await self.get(ann, "ended")
+            await self.send(agent, type="start", conversation=self.chat[self.ann].pk)
+            while "call" not in (data := await ann.receive_json_from()):
+                pass
+            await self.send(ann, type="decline", id=data["call"]["id"])
+            await self.get(ann, "ended")
+        self.scenario(run)
+        client, messages = APIClient(), f"/api/conversations/{self.chat[self.ann].pk}/messages/?limit=50"
+        client.force_authenticate(self.ann)
+        talked, declined = client.get(messages).data
+        self.assertEqual(talked["text"], "Audio call (0:00)")
+        self.assertEqual((talked["call"]["status"], talked["call"]["seconds"]), ("ended", 0))
+        self.assertEqual((declined["call"]["status"], declined["call"]["seconds"]), ("rejected", None))
+        found = client.get(f"/api/conversations/{self.chat[self.ann].pk}/media/?kind=calls").data
+        self.assertEqual([m["id"] for m in found], [declined["id"], talked["id"]])
+        client.force_authenticate(self.staff)
+        self.assertEqual(client.patch(f"/api/messages/{talked['id']}/", {"text": "x"}, format="json").status_code, 403)
+        client.force_authenticate(self.ben)
+        self.assertEqual(client.get(messages).status_code, 404)
 
     def test_page_opened_while_ringing_rings_too(self):
         async def run(join):
@@ -1520,3 +1583,153 @@ class CallTests(TransactionTestCase):
         self.assertContains(self.client.get("/admin/chat/call/"), "ann")
         self.client.force_login(self.staff)
         self.assertEqual(self.client.get("/admin/chat/callsettings/").status_code, 403)
+
+
+class EditTests(TestCase):
+    def setUp(self):
+        from .models import Message
+        cache.clear()
+        self.ann, self.ben = User.objects.create_user("ann"), User.objects.create_user("ben")
+        self.staff = User.objects.create_user("staff", is_staff=True)
+        chat = Conversation.objects.create(customer=self.ann)
+        self.hers = Message.objects.create(conversation=chat, sender=self.ann, text="hers")
+        self.support = Message.objects.create(conversation=chat, sender=self.staff, text="support")
+
+    def edit(self, user, message):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client.patch(f"/api/messages/{message.pk}/", {"text": "changed"}, format="json").status_code
+
+    def test_each_side_edits_only_its_own_messages(self):
+        self.assertEqual(self.edit(self.ann, self.hers), 200)
+        self.assertEqual(self.edit(self.staff, self.support), 200)
+        self.assertEqual(self.edit(self.ann, self.support), 403)
+        self.assertEqual(self.edit(self.staff, self.hers), 403)
+        self.assertEqual(self.edit(self.ben, self.hers), 404)
+
+    def test_customers_have_15_minutes(self):
+        from .models import Message
+        Message.objects.update(created=timezone.now() - timedelta(minutes=16))
+        self.assertEqual(self.edit(self.ann, self.hers), 400)
+        self.assertEqual(self.edit(self.staff, self.support), 200)
+
+
+class CashoutTests(TestCase):
+    def setUp(self):
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_ = override_settings(MEDIA_ROOT=media.name)
+        settings_.enable()
+        self.addCleanup(settings_.disable)
+        self.media = media.name
+        self.client.force_login(User.objects.create_superuser("boss", password="pw"))
+
+    def photo(self):
+        out, exif = io.BytesIO(), Image.Exif()
+        exif[0x010E] = "secret place"
+        Image.new("RGB", (30, 20), "red").save(out, "JPEG", exif=exif)
+        return SimpleUploadedFile("../../me.jpg", out.getvalue())
+
+    def save(self, url="add/", **data):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(f"/admin/chat/cashout/{url}", {
+                "name": "Maria G.", "amount": "120", "paid_on": "2026-12-30", **data})
+
+    def files(self):
+        folder = os.path.join(self.media, "branding/cashouts")
+        return os.listdir(folder) if os.path.isdir(folder) else []
+
+    def test_only_confirmed_cashouts_are_public(self):
+        self.assertEqual(APIClient().get("/api/cashouts/").data, [])
+        self.save()
+        self.save(name="Ben K.", confirmed="on")
+        self.assertEqual([(c["name"], c["amount"]) for c in APIClient().get("/api/cashouts/").data], [("Ben K.", "120.00")])
+
+    def test_photo_is_cleaned_replaced_and_removed(self):
+        from .models import Cashout
+        self.save(confirmed="on", photo=self.photo())
+        name, = self.files()
+        self.assertRegex(name, r"^[0-9a-f]{32}\.jpg$")
+        with open(os.path.join(self.media, "branding/cashouts", name), "rb") as f:
+            self.assertNotIn(b"secret place", f.read())
+        url = f"{Cashout.objects.get().pk}/change/"
+        self.save(url, confirmed="on")
+        self.assertEqual(self.files(), [name]) # kept when nothing new is chosen
+        self.save(url, confirmed="on", photo=self.photo())
+        replaced, = self.files()
+        self.assertNotEqual(replaced, name)
+        with self.captureOnCommitCallbacks(execute=True):
+            Cashout.objects.all().delete()
+        self.assertEqual(self.files(), [])
+
+    def test_bad_photo_is_refused(self):
+        self.assertContains(self.save(photo=SimpleUploadedFile("a.jpg", b"<svg>")), "Upload a valid image")
+
+
+@override_settings(VAPID_PRIVATE_KEY="")
+class SupportToolTests(TestCase):
+    def setUp(self):
+        from .models import AwaySettings, Message
+        cache.clear()
+        self.Away, self.Message = AwaySettings, Message
+        self.boss = User.objects.create_superuser("boss", password="pw")
+        self.ann = User.objects.create_user("ann")
+        self.chat = Conversation.objects.create(customer=self.ann)
+        online = patch("chat.consumers.ONLINE_ADMINS", set())
+        self.online = online.start()
+        self.addCleanup(online.stop)
+
+    def as_user(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def write(self, user=None):
+        response = self.as_user(user or self.ann).post(f"/api/conversations/{self.chat.pk}/messages/", {"text": "hi"}, format="json")
+        self.assertEqual(response.status_code, 201)
+
+    def away(self):
+        return self.Message.objects.filter(automatic=True).count()
+
+    def test_one_away_reply_and_the_customer_still_counts_as_waiting(self):
+        self.write()
+        self.write()
+        self.assertEqual(self.away(), 1)
+        listed = self.as_user(self.boss).get("/api/conversations/").data[0]
+        self.assertEqual((listed["last"], listed["last_from_admin"]), ("hi", False))
+        shown = self.as_user(self.ann).get(f"/api/conversations/{self.chat.pk}/messages/").data
+        self.assertEqual([(m["automatic"], m["from_admin"]) for m in shown], [(False, False), (True, True), (False, False)])
+        self.Message.objects.update(created=timezone.now() - timedelta(hours=7))
+        self.write()
+        self.assertEqual(self.away(), 2)
+
+    def test_no_away_reply_when_not_needed(self):
+        self.write(self.boss)
+        self.online.add(self.boss.pk)
+        self.write()
+        self.online.clear()
+        self.Away(enabled=False).save()
+        self.write()
+        self.assertEqual(self.away(), 0)
+
+    def test_a_failing_away_reply_does_not_lose_the_message(self):
+        with patch("chat.replies.AwaySettings.current", side_effect=RuntimeError):
+            self.write()
+        self.assertEqual(self.Message.objects.count(), 1)
+
+    def test_quick_replies_are_for_support(self):
+        self.assertEqual(self.as_user(self.ann).get("/api/quick-replies/").status_code, 403)
+        self.assertEqual(self.as_user(self.boss).get("/api/quick-replies/").data[0]["title"], "Greeting")
+
+    def test_rules_are_public_and_edited_in_the_admin(self):
+        from .models import PlatformRule
+        rules = APIClient().get("/api/rules/").data
+        self.assertEqual([r["title"] for r in rules][:2], ["Minimum Cashout Rule", "Maximum Cashout Rule"])
+        self.client.force_login(self.boss)
+        self.client.post(f"/admin/chat/platformrule/{rules[0]['id']}/change/",
+                         {"title": "New", "summary": "5x", "position": 9, "shown": "on"})
+        PlatformRule.objects.filter(pk=rules[1]["id"]).update(shown=False)
+        self.assertEqual([r["title"] for r in APIClient().get("/api/rules/").data][-1], "New")
+        self.assertEqual(len(APIClient().get("/api/rules/").data), 3)
+        for page in ("quickreply", "awaysettings"):
+            self.assertEqual(self.client.get(f"/admin/chat/{page}/add/").status_code, 200)

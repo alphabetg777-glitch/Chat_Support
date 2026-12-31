@@ -35,11 +35,12 @@ from channels.layers import get_channel_layer
 from PIL import Image
 from pywebpush import WebPushException, webpush
 
-from .auth import (AuthThrottle, DailyDocumentThrottle, DailyImageThrottle, DailyVoiceThrottle,
+from .auth import (ActionThrottle, AuthThrottle, DailyDocumentThrottle, DailyImageThrottle, DailyVoiceThrottle,
                    DocumentThrottle, ImageThrottle, MessageThrottle, VoiceThrottle,
                    record_failure, start_session, too_many_failures)
 from .files import check_orphan_files
-from .models import Call, CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PushSubscription, SavedMessage
+from .models import Call, CompanyConfig, Conversation, EmailOTP, FavoriteCustomer, MailConfig, Message, PlatformRule, PushSubscription, SavedMessage
+from .replies import send_away_reply
 from .uploads import (MAX_DOCUMENT_SIZE, MAX_VOICE_SIZE, display_name, document_extension,
                       voice_extension, voice_seconds)
 
@@ -49,6 +50,7 @@ logger = logging.getLogger(__name__)
 OTP_TTL = timedelta(minutes=10)
 OTP_MAX_ATTEMPTS = 5
 MESSAGE_TTL = timedelta(days=30)
+CUSTOMER_EDIT_TIME = timedelta(minutes=15) # also in MessageActions.jsx
 CLEANUP_BATCH = 500
 CLEANUP_INTERVAL = 24 * 60 * 60 # seconds
 MAX_PAGE_SIZE = 100
@@ -154,10 +156,11 @@ def message_data(m, viewer=None):
     removed the quoted message from their view)."""
     data = { "id" : m.id, "conversation" : m.conversation_id, "text" : m.text,
              "image" : m.image.url if m.image else None, "file" : None, "audio" : None,
-             "edited" : m.edited, "from_admin" : m.sender.is_staff,
+             "edited" : m.edited, "automatic" : m.automatic, "from_admin" : m.sender.is_staff,
              "created" : m.created.isoformat(),
              "client_id" : str(m.client_id) if m.client_id else None,
-             "pinned" : bool(m.pinned_at), "reply" : None }
+             "pinned" : bool(m.pinned_at), "reply" : None,
+             "call" : { "status" : m.call.status, "seconds" : m.call.seconds } if m.call_id else None }
     if m.file and m.audio_seconds:
         data["audio"] = { "url" : m.file.url, "seconds" : m.audio_seconds }
     elif m.file:
@@ -199,7 +202,7 @@ def visible_messages(user):
 def for_viewer(messages, user):
     """Load all that message_data() shows this person, in a fixed number of queries."""
     hidden = Message.hidden_for.through.objects.filter(user=user, message=OuterRef("reply_to"))
-    return (messages.select_related("sender", "reply_to__sender", "conversation")
+    return (messages.select_related("sender", "reply_to__sender", "conversation", "call")
             .prefetch_related("reactions")
             .annotate(quote_hidden=Exists(hidden),
                       saved_by_viewer=Exists(SavedMessage.objects.filter(user=user, message=OuterRef("pk")))))
@@ -217,8 +220,9 @@ def quote_data(m, viewer):
              "kind" : attachment_kind(quoted.image, quoted.file, quoted.audio_seconds), "from_admin" : quoted.sender.is_staff }
 
 def with_last_message(chats):
-    """Fetch each conversation's customer and newest message in the same query."""
-    newest = Message.objects.filter(conversation=OuterRef("pk")).order_by("-id")
+    """Fetch each conversation's customer and newest message in the same query.
+    Automatic replies don't count: support must still see that a customer waits."""
+    newest = Message.objects.filter(conversation=OuterRef("pk"), automatic=False).order_by("-id")
     return chats.select_related("customer").annotate(
         last_id=Subquery(newest.values("id")[:1]),
         last_text=Subquery(newest.values("text")[:1]),
@@ -234,7 +238,7 @@ def conversation_data(c, last=None):
         last_id, text, from_admin = c.last_id, c.last_text, c.last_from_admin
         kind = attachment_kind(c.last_image, c.last_file, c.last_audio_seconds)
     else:
-        last = last or c.messages.select_related("sender").last()
+        last = last or c.messages.filter(automatic=False).select_related("sender").last()
         last_id, text, from_admin = (last.id, last.text, last.sender.is_staff) if last else (None, "", None)
         kind = attachment_kind(last.image, last.file, last.audio_seconds) if last else None
     return { "id" : c.id, "customer" : c.customer.username, "customer_id" : c.customer_id,
@@ -296,6 +300,7 @@ def send_push(user, chat):
 
 
 def push_to(user, notification):
+    """`user` may be an id."""
     payload = json.dumps({ **notification, "icon" : "/icons/icon-192.png" })
     for sub in PushSubscription.objects.filter(user=user):
         if not is_push_service(sub.endpoint): # saved before endpoints were checked
@@ -315,9 +320,9 @@ def push_to(user, notification):
             if status in (404, 410):
                 sub.delete()  # expired/invalid — clean up
             else:
-                logger.warning("Web push to user %s failed: %s", user.pk, e)
+                logger.warning("Web push to user %s failed: %s", sub.user_id, e)
         except Exception as e: # timeout or connection error: still try the other devices
-            logger.warning("Web push to user %s failed: %s", user.pk, e)
+            logger.warning("Web push to user %s failed: %s", sub.user_id, e)
 
 
 def notify_message(chat, message):
@@ -608,6 +613,8 @@ def messages(request, pk):
     broadcast_safely(chat, message, is_new=True)
     if settings.VAPID_PRIVATE_KEY:
         run_in_background(notify_message, chat, message)
+    if not request.user.is_staff:
+        send_away_reply(chat)
     return Response(message_data(message, request.user), status=201)
 
 
@@ -622,11 +629,17 @@ def conversation_detail(request, pk):
 
 
 @api_view(["PATCH", "DELETE"])
-@permission_classes([IsAdminUser])
+@throttle_classes([ActionThrottle])
 def edit_message(request, pk):
+    """Each side edits only its own messages; customers for a short time. Only
+    support can delete."""
+    staff = request.user.is_staff
+    found = Message.objects.all() if staff else visible_messages(request.user)
     message = get_object_or_404(
-        Message.objects.select_related("sender", "reply_to__sender", "conversation__customer"), pk=pk)
+        found.select_related("sender", "reply_to__sender", "conversation__customer", "call"), pk=pk)
     if request.method == "DELETE":
+        if not staff:
+            return Response({ "error" : "Only support can delete messages." }, status=403)
         if not request.user.is_superuser:
             # Staff "delete for me" — hidden only for that staff member.
             message.hidden_for.add(request.user)
@@ -643,6 +656,10 @@ def edit_message(request, pk):
             logger.exception("Failed to broadcast deletion of message %s", message_id)
         return Response(status=204)
 
+    if message.sender.is_staff != staff or message.call_id:
+        return Response({ "error" : "You can only edit your own messages." }, status=403)
+    if not staff and message.created < timezone.now() - CUSTOMER_EDIT_TIME:
+        return Response({ "error" : "Messages can only be edited for 15 minutes." }, status=400)
     text = str(request.data.get("text", "")).strip()
     if not text or len(text) > 2000:
         return Response({ "error" : "A message must have 1 to 2000 characters." }, status=400)
@@ -667,6 +684,12 @@ def site_config(request):
         "company_name" : cfg.company_name if cfg else "Alphabet-777",
         "logo" : cfg.logo.url if cfg and cfg.logo else None,
     })
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def platform_rules(request):
+    return Response(list(PlatformRule.objects.filter(shown=True).values("id", "icon", "title", "summary", "details")))
 
 
 @api_view(["GET"])

@@ -1,11 +1,15 @@
+from django import forms
 from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 
 from .calls import setting_changed
-from .models import Call, CallSettings, CompanyConfig, Conversation, MailConfig, Message
+from .cashouts import public_photo, remove_photo_later
+from .models import (AwaySettings, Call, CallSettings, Cashout, CompanyConfig, Conversation, MailConfig, Message,
+                     PlatformRule, QuickReply)
 
 
 admin.site.unregister(User)
@@ -100,12 +104,50 @@ class CallAdmin(admin.ModelAdmin):
 
     @admin.display
     def duration(self, obj):
-        if obj.connected_at and obj.ended_at:
-            minutes, seconds = divmod(int((obj.ended_at - obj.connected_at).total_seconds()), 60)
-            return f"{minutes}:{seconds:02}"
+        if obj.seconds is not None:
+            return f"{obj.seconds // 60}:{obj.seconds % 60:02}"
 
     def has_add_permission(self, request):
         return False
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+class CashoutForm(forms.ModelForm):
+    def clean_photo(self):
+        photo = self.cleaned_data.get("photo")
+        return public_photo(photo) if isinstance(photo, UploadedFile) else photo
+
+
+@admin.register(Cashout)
+class CashoutAdmin(admin.ModelAdmin):
+    form = CashoutForm
+    list_display = ("name", "amount", "game", "paid_on", "confirmed")
+    list_filter = ("confirmed",)
+
+    def save_model(self, request, obj, form, change):
+        old = Cashout.objects.filter(pk=obj.pk).first() if change else None
+        super().save_model(request, obj, form, change)
+        if old and old.photo.name != obj.photo.name:
+            remove_photo_later(old.photo)
+
+
+@admin.register(PlatformRule)
+class PlatformRuleAdmin(admin.ModelAdmin):
+    list_display = ("title", "summary", "position", "shown")
+    list_editable = ("position", "shown")
+
+
+@admin.register(QuickReply)
+class QuickReplyAdmin(admin.ModelAdmin):
+    list_display = ("title", "text", "position")
+    list_editable = ("position",)
+
+
+@admin.register(AwaySettings)
+class AwaySettingsAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "enabled", "text")
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not AwaySettings.objects.exists()

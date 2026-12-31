@@ -18,10 +18,10 @@ from asgiref.sync import async_to_sync
 from channels.db import database_sync_to_async
 from channels.layers import get_channel_layer
 from django.conf import settings
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
-from .models import Call, CallSettings
+from .models import Call, CallSettings, Message
 from .receipts import customer_of, valid_id
 
 logger = logging.getLogger(__name__)
@@ -109,6 +109,40 @@ def _update(call_id, **changes):
         logger.exception("Could not update call %s", call_id)
 
 
+def _finish_record(call_id, status):
+    """Closes the record and leaves an entry in the chat."""
+    from . import views
+    _update(call_id, status=status, ended_at=timezone.now())
+    try:
+        call = Call.objects.select_related("conversation__customer", "started_by").filter(pk=call_id).first()
+        if not call or not call.started_by: # deleted meanwhile
+            return
+        chat = call.conversation
+        with transaction.atomic():
+            message = Message.objects.create(conversation=chat, sender=call.started_by, text=str(call), call=call)
+            chat.updated = message.created
+            chat.save(update_fields=["updated"])
+    except DatabaseError:
+        logger.exception("Could not add call %s to the chat", call_id)
+        return
+    views.broadcast_safely(chat, message, is_new=True)
+    if status in (Call.MISSED, Call.CANCELLED):
+        push_call(chat.customer_id, chat.pk, call_id, missed=True)
+
+
+def push_call(customer, conversation, call_id, missed=False):
+    """For a customer who may not have the site open. The missed call
+    notification takes the place of the ringing one."""
+    from . import views
+    from .consumers import VIEWING
+    if settings.VAPID_PRIVATE_KEY and VIEWING.get(customer) != conversation:
+        views.run_in_background(views.push_to, customer, {
+            "title": "Missed call from Support" if missed else "Support is calling you",
+            "body": "Tap to open your chat." if missed else "Tap to open your chat and answer.",
+            "url": f"/?conv={conversation}", "tag": f"call-{call_id}",
+        })
+
+
 # ---- sending ----
 
 async def _to(channel, **data):
@@ -128,7 +162,7 @@ async def finish(call, status):
         call.cancel(name)
     await _to(call.channels["agent"], type="ended", id=call.id, reason=status)
     await _to_customer(call, type="ended", id=call.id, reason=status)
-    await database_sync_to_async(_update)(call.id, status=status, ended_at=timezone.now())
+    await database_sync_to_async(_finish_record)(call.id, status)
 
 
 # ---- connection messages: cleaned, so neither side learns the other's address ----
@@ -200,7 +234,6 @@ def _mark_connected(call_id):
 
 
 async def _start(user, channel, conversation):
-    from .consumers import ONLINE
     if not user.is_staff or not valid_id(conversation):
         return
     enabled, max_calls, customer = await database_sync_to_async(_start_info)(conversation)
@@ -214,8 +247,6 @@ async def _start(user, channel, conversation):
         message = "You are already on a call."
     elif any(c.customer == customer for c in CALLS.values()):
         message = "This customer is already on a call."
-    elif customer not in ONLINE:
-        message = "The customer isn't online right now."
     elif len(CALLS) >= max_calls:
         message = "All call lines are busy. Please try again in a moment."
     if message:
@@ -233,6 +264,8 @@ async def _start(user, channel, conversation):
     call.after("ring", RING_SECONDS, Call.MISSED)
     await _to(channel, type="ringing", id=call.id, key=call.keys["agent"], ice=relay_access(call, "agent"))
     await _to_customer(call, **incoming(call))
+    # Offline customers can still answer: opening the site within the ringing time rings there.
+    push_call(customer, conversation, call.id)
 
 
 def incoming(call):

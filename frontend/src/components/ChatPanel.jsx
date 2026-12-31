@@ -2,16 +2,20 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { linkExpired } from "../chat/attachments";
 import { copyText } from "../chat/copyText";
 import { lastSeenLabel } from "../chat/lastSeen";
-import { quoteFrom } from "../chat/messageList";
+import { isMine, quoteFrom } from "../chat/messageList";
 import Avatar from "./Avatar";
+import CallMessage from "./CallMessage";
 import Composer from "./Composer";
 import DocumentMessage from "./DocumentMessage";
 import Gallery from "./Gallery";
+import Icon from "./Icon";
+import MessageActions from "./MessageActions";
 import MessageFooter from "./MessageFooter";
 import MessageQuote from "./MessageQuote";
 import Modal from "./Modal";
 import PhotoViewer from "./PhotoViewer";
 import PinnedBanner from "./PinnedBanner";
+import SwipeToReply from "./SwipeToReply";
 import { useToast } from "./Toast";
 import VoiceMessage from "./VoiceMessage";
 
@@ -109,12 +113,11 @@ const keyOf = (m) => m.client_id || m.id;
 
 export default function ChatPanel({
   user, conversation, messages, loaded, failed, hasMore, reconnecting, online, lastSeen,
-  onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen, onClose,
+  onSend, onRetry, onDiscard, onLoadOlder, onReload, onEdit, onDelete, onBack, onToggleOpen,
   typing, onTyping, onStopTyping, onAtBottom,
-  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen, onSearch, onLoadMedia, onCall, inCall,
+  hasNewer, pins, focus, onFocused, onGoTo, onGoLive, onLoadNewer, onReact, onPin, onSave, onRefreshLink, onScreen, onSearch, onLoadMedia, onCall, inCall, onLoadQuickReplies,
 }) {
   const [editingId, setEditingId] = useState(null);
-  const [editText, setEditText] = useState("");
   const [photo, setPhoto] = useState(null); // the message whose photo is open
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [untrusted, setUntrusted] = useState(null); // a customer's document support is about to open
@@ -173,20 +176,29 @@ export default function ChatPanel({
     link.click();
   }
 
-  function startEdit(m) {
-    setEditingId(m.id);
-    setEditText(m.text);
+  function startReply(id) {
+    setEditingId(null);
+    setReply(id);
   }
 
-  function saveEdit() {
-    const text = editText.trim();
-    if (text) onEdit(editingId, text);
-    setEditingId(null);
+  function startEdit(m) {
+    setReply(null);
+    setEditingId(m.id);
+  }
+
+  // "You replied to Support team"
+  function replyLabel(m) {
+    const who = m.from_admin === user.is_admin ? "You" : sideName(m.from_admin);
+    const quote = quoteOf(m);
+    if (!quote.id) return `${who} replied`;
+    const whose = quote.from_admin === user.is_admin ? "you" : sideName(quote.from_admin);
+    if (quote.from_admin === m.from_admin) return `${who} replied to ${who === "You" ? "yourself" : "their own message"}`;
+    return `${who} replied to ${whose}`;
   }
 
   const handlers = {
-    retry: onRetry, discard: onDiscard, reply: setReply, react: onReact, pin: onPin, save: onSave, copy,
-    edit: user.is_admin ? startEdit : undefined,
+    retry: onRetry, discard: onDiscard, reply: startReply, react: onReact, pin: onPin, save: onSave, copy,
+    edit: startEdit,
     remove: user.is_admin ? onDelete : undefined,
   };
 
@@ -212,7 +224,7 @@ export default function ChatPanel({
   return (
     <section className="chat-main">
       <div className="chat-head">
-        {onBack && <button className="icon-btn back-btn" onClick={onBack} aria-label="Back">←</button>}
+        {onBack && <button className="icon-btn back-btn" onClick={onBack} aria-label="Back"><Icon name="back" /></button>}
         <Avatar name={talkingTo || "?"} size={36} />
         <div className="who">
           <strong>{talkingTo}</strong>
@@ -223,12 +235,11 @@ export default function ChatPanel({
           </small>
         </div>
         {onCall && (
-          <button className="icon-btn" onClick={() => onCall(conversation.id)} disabled={!online || inCall} aria-label="Start an audio call"
-            title={online ? "Start an audio call" : "The customer isn't online"}>📞</button>
+          <button className="icon-btn" onClick={() => onCall(conversation.id)} disabled={inCall} aria-label="Start an audio call"
+            title={online ? "Start an audio call" : "The customer is offline. They'll be notified, and see a missed call if they don't answer."}><Icon name="phone" /></button>
         )}
-        <button className="icon-btn" onClick={onSearch} aria-label="Search this chat" title="Search this chat">🔍</button>
-        <button className="icon-btn" onClick={() => setGalleryOpen(true)} aria-label="Photos, files and links" title="Photos, files and links">🗂️</button>
-        {onClose && <button className="icon-btn" onClick={onClose} aria-label="Minimize support chat">×</button>}
+        <button className="icon-btn" onClick={onSearch} aria-label="Search this chat" title="Search this chat"><Icon name="search" /></button>
+        <button className="icon-btn" onClick={() => setGalleryOpen(true)} aria-label="Photos, files, links and calls" title="Photos, files, links and calls"><Icon name="gallery" /></button>
         {onToggleOpen && (
           <button className="btn btn-outline btn-sm" onClick={onToggleOpen}>
             {conversation.is_open ? "Close chat" : "Reopen chat"}
@@ -249,7 +260,7 @@ export default function ChatPanel({
         )}
         {loaded && messages.length === 0 && (
           <div className="empty">
-            <span className="glyph">💬</span>
+            <span className="glyph"><Icon name="chat" size={40} /></span>
             <strong>No messages yet</strong>
             <span>Say hello to get the conversation started.</span>
           </div>
@@ -265,30 +276,15 @@ export default function ChatPanel({
                     (i === b.msgs.length - 1
                       ? <Avatar name={talkingTo || "?"} size={26} />
                       : <span className="avatar-gap" />)}
-                  <p className={`msg${m.image && !m.text ? " img-only" : ""}${m.pending ? ` ${m.pending}` : ""}`}>
-                    {editingId === m.id ? (
-                      <span className="msg-edit-box">
-                        <textarea
-                          value={editText}
-                          autoFocus
-                          rows={3}
-                          maxLength={2000}
-                          onChange={(e) => setEditText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); saveEdit(); }
-                            if (e.key === "Escape") setEditingId(null);
-                          }}
-                        />
-                        <span className="row">
-                          <button className="btn btn-primary btn-sm" onClick={saveEdit}>Save</button>
-                          <button className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>Cancel</button>
-                        </span>
-                      </span>
-                    ) : (
+                  <div className="msg-stack">
+                    {m.reply && (
                       <>
-                        {m.reply && (
-                          <MessageQuote quote={quoteOf(m)} name={sideName(quoteOf(m).from_admin)} onClick={() => goTo(m.reply.id)} />
-                        )}
+                        <small className="reply-label"><Icon name="reply" size={13} />{replyLabel(m)}</small>
+                        <MessageQuote quote={quoteOf(m)} onClick={() => goTo(m.reply.id)} />
+                      </>
+                    )}
+                    <SwipeToReply className="msg-line" own={b.from_admin === user.is_admin} onReply={m.pending ? undefined : () => startReply(m.id)}>
+                      <div className={`msg${m.image && !m.text ? " img-only" : ""}${m.pending ? ` ${m.pending}` : ""}${m.id === editingId ? " editing" : ""}`}>
                         {m.image && (
                           <img
                             className="msg-img"
@@ -302,11 +298,25 @@ export default function ChatPanel({
                         )}
                         {m.audio && <VoiceMessage audio={m.audio} onLinkExpired={() => onRefreshLink(conversation.id, m.id, m.audio.url)} />}
                         {m.file && <DocumentMessage file={m.file} onOpen={() => openDocument(m)} />}
-                        {m.text}
-                        <MessageFooter message={m} own={b.from_admin === user.is_admin} user={user} time={timeLabel(m.created)} on={handlers} />
-                      </>
+                        {m.call
+                          ? <CallMessage call={m.call} own={b.from_admin === user.is_admin} onCall={onCall && !inCall ? () => onCall(conversation.id) : undefined} />
+                          : m.text}
+                        <MessageFooter message={m} own={b.from_admin === user.is_admin} time={timeLabel(m.created)} on={handlers} />
+                      </div>
+                      {!m.pending && <MessageActions message={m} own={b.from_admin === user.is_admin} user={user} on={handlers} />}
+                    </SwipeToReply>
+                    {m.reactions?.length > 0 && (
+                      <div className="reactions">
+                        {m.reactions.map((r) => (
+                          <button key={r.emoji} className={isMine(r, user) ? "reaction mine" : "reaction"} aria-pressed={isMine(r, user)}
+                            aria-label={`${r.emoji} ${r.count}${isMine(r, user) ? ", including you" : ""}`}
+                            onClick={() => onReact(m.id, isMine(r, user) ? null : r.emoji)}>
+                            {r.emoji}{r.count > 1 && ` ${r.count}`}
+                          </button>
+                        ))}
+                      </div>
                     )}
-                  </p>
+                  </div>
                 </div>
               ))}
             </div>
@@ -321,11 +331,12 @@ export default function ChatPanel({
       </div>
 
       <Composer key={conversation.id} drafts={drafts} conversationId={conversation.id} onSend={onSend}
-        replyTo={replyMessage && { message: replyMessage, quote: quoteFrom(replyMessage), name: sideName(replyMessage.from_admin) }}
-        onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} onScreen={onScreen} />
+        replyTo={replyMessage && { message: replyMessage, quote: quoteFrom(replyMessage), name: replyMessage.from_admin === user.is_admin ? "yourself" : sideName(replyMessage.from_admin) }}
+        editing={byId.get(editingId)} onSaveEdit={(text) => onEdit(editingId, text)} onCancelEdit={() => setEditingId(null)}
+        onCancelReply={() => setReply(null)} onTyping={onTyping} onStopTyping={onStopTyping} onScreen={onScreen} onLoadQuickReplies={onLoadQuickReplies} />
 
       {galleryOpen && (
-        <Gallery load={onLoadMedia} onPhoto={setPhoto} onDocument={openDocument} onClose={() => setGalleryOpen(false)}
+        <Gallery user={user} load={onLoadMedia} onPhoto={setPhoto} onDocument={openDocument} onClose={() => setGalleryOpen(false)}
           onGoTo={(id) => { setGalleryOpen(false); goTo(id); }} />
       )}
 

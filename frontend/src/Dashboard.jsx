@@ -3,6 +3,7 @@ import { api } from "./api";
 import { ChatStore } from "./chat/ChatStore";
 import { EMPTY_THREAD, visibleMessages } from "./chat/messageList";
 import { canCall } from "./chat/CallManager";
+import { useChatPage } from "./chat/useChatPage";
 import { allowSounds, playSound } from "./chat/sounds";
 import { usePreferences } from "./preferences";
 
@@ -11,9 +12,13 @@ import { useToast } from "./components/Toast";
 import Avatar from "./components/Avatar";
 import ConversationList from "./components/ConversationList";
 import CallPanel from "./components/CallPanel";
+import CashoutStrip from "./components/CashoutStrip";
+import Celebration from "./components/Celebration";
+import Icon from "./components/Icon";
 import ChatPanel from "./components/ChatPanel";
 import UsersPanel from "./components/UsersPanel";
 import Modal from "./components/Modal";
+import PlatformRules from "./components/PlatformRules";
 import Preferences from "./components/Preferences";
 import PromoPopup from "./components/PromoPopup";
 import SavedMessages from "./components/SavedMessages";
@@ -24,12 +29,16 @@ export default function Dashboard({ user, company, logo, onLogout, onShowAuth })
   const [tab, setTab] = useState("chat");
   // Set when the app was opened from a notification (/?conv=<id>).
   const [wantedConversation] = useState(() => Number(new URLSearchParams(location.search).get("conv")) || null);
-  const [chatOpen, setChatOpen] = useState(!!wantedConversation && !!user && !user.is_admin);
+  const isCustomer = !!user && !user.is_admin;
+  const [onChatPage, openChat, closeChat] = useChatPage(!!wantedConversation && isCustomer);
+  const chatOpen = onChatPage && isCustomer;
+  const [effects, setEffects] = useState(() => localStorage.getItem("effects")
+    ? localStorage.getItem("effects") === "on" : !matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [pageVisible, setPageVisible] = useState(!document.hidden);
   const [favoriteIds, setFavoriteIds] = useState(new Set());
   const [favoritePending, setFavoritePending] = useState(new Set());
   const launcherRef = useRef(null);
-  const widgetRef = useRef(null);
+  const chatRef = useRef(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const [savedOpen, setSavedOpen] = useState(false);
   const [searching, setSearching] = useState(null); // { conversation }, or null when closed
@@ -97,13 +106,9 @@ const GAMES = [
     return () => document.removeEventListener("visibilitychange", update);
   }, []);
 
-  function openChat() {
-    setChatOpen(true);
-  }
-
-  function closeChat() {
-    setChatOpen(false);
-    launcherRef.current?.focus();
+  function toggleEffects() {
+    localStorage.setItem("effects", effects ? "off" : "on");
+    setEffects(!effects);
   }
 
   function dismissPromo() {
@@ -112,7 +117,10 @@ const GAMES = [
   }
 
   useEffect(() => {
-    if (chatOpen) widgetRef.current?.focus();
+    if (!chatOpen) return;
+    chatRef.current?.focus();
+    const launcher = launcherRef.current;
+    return () => launcher?.focus({ preventScroll: true });
   }, [chatOpen]);
 
   function updateFavorite({ customer_id, is_favorite }) {
@@ -162,13 +170,8 @@ const GAMES = [
     return () => window.removeEventListener("beforeinstallprompt", onPrompt);
   }, []);
 
-  async function editMessage(id, text) {
-    try {
-      await store.edit(id, text);
-      toast("Message updated.");
-    } catch (e) {
-      toast(e.message, "error");
-    }
+  function editMessage(id, text) {
+    return attempt(() => store.edit(id, text));
   }
 
   async function deleteMessage(id) {
@@ -196,7 +199,7 @@ const GAMES = [
     setSavedOpen(false);
     setSearching(null);
     if (user.is_admin) setTab("chat");
-    else setChatOpen(true);
+    else openChat();
     store.goToMessage(message.conversation, message.id);
   }
 
@@ -257,6 +260,7 @@ const GAMES = [
     onLoadNewer: store.loadNewer,
     onRefreshLink: store.refreshLink,
     onLoadMedia: store.loadMedia,
+    onLoadQuickReplies: user?.is_admin ? store.loadQuickReplies : undefined,
     onSearch: () => setSearching({ conversation: active }),
     onReact: (id, emoji) => attempt(() => store.react(id, emoji)),
     onPin: (id, on) => attempt(() => store.pin(id, on)),
@@ -279,10 +283,14 @@ const GAMES = [
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      {!user?.is_admin && effects && !chatOpen && <Celebration />}
+      <header className="topbar" inert={chatOpen}>
         <img className="logo-round" src={logo || "/logo.png"} alt="" />
         <span className="topbar-name">{company}</span>
         <div className="topbar-actions">
+          {!user?.is_admin && (
+            <button className="icon-btn" onClick={toggleEffects} aria-pressed={effects} aria-label="Fireworks and moving cards" title={effects ? "Turn effects off" : "Turn effects on"}><Icon name="sparkle" /></button>
+          )}
           {installPrompt && (
             <button className="btn btn-outline btn-sm" onClick={() => { installPrompt.prompt(); setInstallPrompt(null); }}>Install app</button>
           )}
@@ -293,7 +301,7 @@ const GAMES = [
       </header>
     <div className="dashboard">
       {user && (
-      <header className="dash-header">
+      <header className="dash-header" inert={chatOpen}>
         <div className="dash-brand">
           <Avatar name={user.username} size={38} />
           <div>
@@ -315,14 +323,14 @@ const GAMES = [
               disabled={pushState === "denied"}
               title={pushState === "denied" ? "Notifications blocked in browser settings" : pushState === "on" ? "Notifications on — tap to turn off" : "Notifications off — tap to enable"}
             >
-              {pushState === "denied" ? "🔕" : "🔔"}
+              <Icon name={pushState === "denied" ? "bellOff" : "bell"} size={18} />
             </button>
           )}
           {user.is_admin && (
-            <button className="btn btn-outline btn-sm" onClick={() => setSearching({ conversation: null })} aria-label="Search all messages" title="Search all messages">🔍</button>
+            <button className="btn btn-outline btn-sm" onClick={() => setSearching({ conversation: null })} aria-label="Search all messages" title="Search all messages"><Icon name="search" size={18} /></button>
           )}
-          <button className="btn btn-outline btn-sm" onClick={() => setSavedOpen(true)} aria-label="Saved messages" title="Saved messages">🔖</button>
-          <button className="btn btn-outline btn-sm" onClick={() => setPreferencesOpen(true)} aria-label="Appearance and sound" title="Appearance and sound">🎨</button>
+          <button className="btn btn-outline btn-sm" onClick={() => setSavedOpen(true)} aria-label="Saved messages" title="Saved messages"><Icon name="bookmark" size={18} /></button>
+          <button className="btn btn-outline btn-sm" onClick={() => setPreferencesOpen(true)} aria-label="Appearance and sound" title="Appearance and sound"><Icon name="sliders" size={18} /></button>
           <button className="btn btn-outline" onClick={() => setConfirmLogout(true)}>Log out</button>
         </div>
       </header>
@@ -336,7 +344,7 @@ const GAMES = [
       )}
 
       {!user?.is_admin && (
-        <main className="customer-home">
+        <main className="customer-home" inert={chatOpen}>
           <section className="game-section trending-section" aria-labelledby="trending-games">
             <h2 id="trending-games">Top Trending Games</h2>
             <div className="game-grid">
@@ -349,6 +357,8 @@ const GAMES = [
               {otherGames.map(renderGame)}
             </div>
           </section>
+          <PlatformRules />
+          <CashoutStrip still={!effects} />
         </main>
       )}
 
@@ -373,7 +383,7 @@ const GAMES = [
             />
           ) : (
             <div className="empty">
-              <span className="glyph">💬</span>
+              <span className="glyph"><Icon name="chat" size={40} /></span>
               <strong>{user?.is_admin ? "Select a conversation" : "Starting your chat…"}</strong>
               {user?.is_admin && <span>Pick a customer conversation from the list.</span>}
             </div>
@@ -384,12 +394,12 @@ const GAMES = [
       {tab === "users" && user?.is_admin && <UsersPanel user={user} favoriteIds={favoriteIds} favoritePending={favoritePending} onFavorite={toggleFavorite} />}
 
       {user && !user.is_admin && (
-        <section className="support-widget" id="support-chat" hidden={!chatOpen} ref={widgetRef} tabIndex={-1} aria-label="Chat with support" onKeyDown={(e) => { if (e.key === "Escape") closeChat(); }}>
+        <section className="chat-page" id="support-chat" hidden={!chatOpen} ref={chatRef} tabIndex={-1} aria-label="Chat with support">
           {active ? (
-            <ChatPanel user={user} conversation={active} {...chatProps} onEdit={editMessage} online={supportOnline} onClose={closeChat} />
+            <ChatPanel user={user} conversation={active} {...chatProps} onEdit={editMessage} online={supportOnline} onBack={closeChat} />
           ) : (
             <div className="widget-loading">
-              <button className="icon-btn widget-close" onClick={closeChat} aria-label="Close support chat">×</button>
+              <button className="icon-btn widget-close" onClick={closeChat} aria-label="Back"><Icon name="back" /></button>
               <p role="status">{loadError || "Connecting to support…"}</p>
               {loadError && <button className="btn btn-outline" onClick={() => store.loadChats()}>Retry</button>}
             </div>
@@ -398,9 +408,9 @@ const GAMES = [
       )}
 
       {!user?.is_admin && (
-        <button className="support-launcher" ref={launcherRef} aria-expanded={chatOpen} aria-controls="support-chat" onClick={() => user ? (chatOpen ? closeChat() : openChat()) : onShowAuth("login")}>
+        <button className="support-launcher" ref={launcherRef} hidden={chatOpen} onClick={() => user ? openChat() : onShowAuth("login")}>
           <span className={supportOnline ? "dot on" : "dot"} />
-          {chatOpen ? "Minimize chat" : "Chat with support"}
+          Chat with support
           {unread[activeId] > 0 && <span className="unread" aria-label={`${unread[activeId]} unread messages`}>{unread[activeId]}</span>}
         </button>
       )}

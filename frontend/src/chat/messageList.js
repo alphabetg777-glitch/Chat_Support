@@ -107,6 +107,8 @@ export function applyReceipt(thread, { kind, up_to, at }) {
 
 export const quoteFrom = (m) => ({ id: m.id, text: m.text, kind: kindOf(m), from_admin: m.from_admin });
 
+export const isMine = (reaction, user) => reaction.user_ids.includes(user.id);
+
 // Saved messages followed by the ones still being sent.
 export function visibleMessages(thread, outbox, conversation) {
   const saved = new Set(thread.items.map((m) => m.client_id).filter(Boolean));

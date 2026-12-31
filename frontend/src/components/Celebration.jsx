@@ -1,28 +1,31 @@
 import { useEffect, useRef } from "react";
 
 const FRAME = 1000 / 30;  // 30 pictures a second is smooth enough and easy on phones
-const COLORS = ["#d4af37", "#f1d56e", "#75d5a0", "#7cc4f5", "#f5a3b8"];
-const GRAVITY = 0.045;
+const COLORS = ["#ffd24a", "#ffe89a", "#5dffa8", "#5cc8ff", "#ff7fa6", "#ff9d3c"];
+const GRAVITY = 0.05;
+const SPARKS = 70;
 const random = (from, to) => from + Math.random() * (to - from);
 
 function newCoin(width, height, anywhere) {
-  return { x: random(0, width), y: anywhere ? random(-height, height) : random(-80, -20), size: random(6, 12),
-    speed: random(1.2, 2.8), spin: random(0, 6), turn: random(0.05, 0.12) };
+  return { x: random(0, width), y: anywhere ? random(-height, height) : random(-80, -20), size: random(12, 22),
+    speed: random(1.8, 4), spin: random(0, 6), turn: random(0.05, 0.12) };
 }
 
 function drawCoin(ctx, { x, y, size, spin }) {
   const width = Math.max(Math.abs(Math.cos(spin)) * size, 1.5); // narrower as it turns
   ctx.beginPath();
   ctx.ellipse(x, y, width, size, 0, 0, Math.PI * 2);
-  ctx.fillStyle = "#d4af37";
+  ctx.fillStyle = "#ffc93c";
   ctx.fill();
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = "#8a6a1f";
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#a8780f";
   ctx.stroke();
   if (width < size * 0.5) return;
   ctx.beginPath();
   ctx.ellipse(x, y, width * 0.65, size * 0.65, 0, 0, Math.PI * 2);
-  ctx.strokeStyle = "#f7e2a0";
+  ctx.fillStyle = "#ffe07a";
+  ctx.fill();
+  ctx.strokeStyle = "#fff3c4";
   ctx.stroke();
 }
 
@@ -42,15 +45,15 @@ export default function Celebration() {
       canvas.width = width * scale;
       canvas.height = height * scale;
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      const count = Math.min(Math.round(width / 45), 26);
+      const count = Math.min(Math.round(width / 38), 34);
       coins = Array.from({ length: count }, () => newCoin(width, height, true));
     }
 
     function burst() {
       const x = random(width * 0.1, width * 0.9), y = random(height * 0.1, height * 0.5);
       const color = COLORS[Math.floor(Math.random() * COLORS.length)];
-      for (let i = 0; i < 36; i++) {
-        const angle = (i / 36) * Math.PI * 2, speed = random(1.2, 3.6);
+      for (let i = 0; i < SPARKS; i++) {
+        const angle = (i / SPARKS) * Math.PI * 2, speed = random(2, 6.5);
         sparks.push({ x, y, dx: Math.cos(angle) * speed, dy: Math.sin(angle) * speed, life: 1, color });
       }
     }
@@ -61,14 +64,16 @@ export default function Celebration() {
       last = now;
       if (now > nextBurst) {
         burst();
-        nextBurst = now + random(1400, 3000); // well below flashing speed
+        nextBurst = now + random(1000, 2200); // well below flashing speed
       }
       ctx.clearRect(0, 0, width, height);
       sparks = sparks.filter((s) => s.life > 0);
+      ctx.globalCompositeOperation = "lighter"; // crossing sparks shine brighter
+      ctx.lineCap = "round";
       for (const s of sparks) {
         ctx.globalAlpha = s.life;
         ctx.strokeStyle = s.color;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 3.5;
         ctx.beginPath();
         ctx.moveTo(s.x - s.dx * 3, s.y - s.dy * 3);
         ctx.lineTo(s.x, s.y);
@@ -77,9 +82,10 @@ export default function Celebration() {
         s.y += s.dy;
         s.dx *= 0.98;
         s.dy = s.dy * 0.98 + GRAVITY;
-        s.life -= 0.016;
+        s.life -= 0.013;
       }
-      ctx.globalAlpha = 0.85;
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
       coins.forEach((coin, i) => {
         drawCoin(ctx, coin);
         coin.y += coin.speed;

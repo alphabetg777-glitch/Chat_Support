@@ -197,11 +197,11 @@ class QuickReply(models.Model):
 
 
 class AwaySettings(models.Model):
-    """Singleton row: the automatic reply while no support agent is online."""
-    enabled = models.BooleanField("away message on", default=True,
-        help_text="Sent when a customer writes and no support agent has the site open, at most once every 6 hours per customer.")
-    text = models.TextField("message", max_length=2000,
-        default="Thanks for your message! Our team is away right now. We'll reply here as soon as we're back.")
+    """Singleton row: the automatic reply to a customer support has not answered yet."""
+    enabled = models.BooleanField("automatic reply on", default=True,
+        help_text="Sent at once when a customer writes, at most every 6 hours per customer. Not sent while support is online and has written in that chat in the last 6 hours.")
+    text = models.TextField("message", max_length=2000, help_text="{name} becomes the customer's username.",
+        default="Hi {name}! 👋 Thanks for your message. Our support team will be with you soon. Feel free to share any details here in the meantime.")
 
     @classmethod
     def current(cls):
@@ -212,10 +212,10 @@ class AwaySettings(models.Model):
         super().save(*args, **kwargs)
 
     def __str__(self):
-        return "Away message"
+        return "Automatic reply"
 
     class Meta:
-        verbose_name_plural = "Away message"
+        verbose_name_plural = "Automatic reply"
 
 
 class CompanyConfig(models.Model):

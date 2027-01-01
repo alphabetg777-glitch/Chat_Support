@@ -1712,6 +1712,15 @@ class SupportToolTests(TestCase):
         self.write()
         self.assertEqual(self.away(), 0)
 
+    def test_automatic_reply_greets_by_name_while_support_is_online(self):
+        self.online.add(self.boss.pk)
+        self.write()
+        self.assertTrue(self.Message.objects.get(automatic=True).text.startswith("Hi ann!"))
+        self.Message.objects.update(created=timezone.now() - timedelta(hours=7))
+        self.write(self.boss)
+        self.write()
+        self.assertEqual(self.away(), 1) # support is already in the conversation
+
     def test_a_failing_away_reply_does_not_lose_the_message(self):
         with patch("chat.replies.AwaySettings.current", side_effect=RuntimeError):
             self.write()
@@ -1725,6 +1734,8 @@ class SupportToolTests(TestCase):
         from .models import PlatformRule
         rules = APIClient().get("/api/rules/").data
         self.assertEqual([r["title"] for r in rules][:2], ["Minimum Cashout Rule", "Maximum Cashout Rule"])
+        self.assertEqual([r["summary"] for r in rules][:2],
+                         ["Minimum cashout is 3x your deposit amount", "Maximum cashout is 10x your deposit amount"])
         self.client.force_login(self.boss)
         self.client.post(f"/admin/chat/platformrule/{rules[0]['id']}/change/",
                          {"title": "New", "summary": "5x", "position": 9, "shown": "on"})

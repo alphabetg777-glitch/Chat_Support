@@ -1,4 +1,4 @@
-"""Saved answers for support, and the automatic reply while nobody is there."""
+"""Saved answers for support, and the automatic reply to customers who are waiting."""
 import logging
 from datetime import timedelta
 
@@ -26,9 +26,10 @@ def send_away_reply(chat):
     """After a customer's message. Never lets a problem here fail that message."""
     from .consumers import ONLINE_ADMINS
     from .views import broadcast_safely
-    if ONLINE_ADMINS:
-        return
     try:
+        recent = timezone.now() - AWAY_REPEAT
+        if ONLINE_ADMINS and chat.messages.filter(sender__is_staff=True, automatic=False, created__gt=recent).exists():
+            return # support is already talking to this customer
         away = AwaySettings.current()
         # Messages need a sender. Customers never see which account it is.
         sender = User.objects.filter(is_superuser=True, is_staff=True, is_active=True).order_by("pk").first()
@@ -36,9 +37,10 @@ def send_away_reply(chat):
             return
         with transaction.atomic():
             Conversation.objects.select_for_update().get(pk=chat.pk) # two messages at once get one reply
-            if chat.messages.filter(automatic=True, created__gt=timezone.now() - AWAY_REPEAT).exists():
+            if chat.messages.filter(automatic=True, created__gt=recent).exists():
                 return
-            message = Message.objects.create(conversation=chat, sender=sender, text=away.text.strip(), automatic=True)
+            text = away.text.strip().replace("{name}", chat.customer.username)
+            message = Message.objects.create(conversation=chat, sender=sender, text=text, automatic=True)
         broadcast_safely(chat, message)
     except Exception:
         logger.exception("Could not send the away reply to conversation %s", chat.pk)
